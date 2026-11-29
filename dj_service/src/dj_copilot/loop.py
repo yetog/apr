@@ -236,21 +236,41 @@ def ingest(folder: str = "", dry_run: bool = True, include_unexpected: bool = Fa
     src = Path(folder).expanduser() if folder else Path.home() / "Music/slskd/downloads"
     report = toolkit.intake_check(str(src))
     state = load()
-    wanted = {_match_key(it["artist"], it["title"]): k for k, it in state["items"].items()
-              if it["status"] in ("queued", "downloaded", "found", "wanted")}
+    open_items = {k: it for k, it in state["items"].items() if it["status"] in ("queued", "downloaded", "found", "wanted")}
+    # Strongest link: the exact file we queued for an item.
+    by_file = {}
+    for k, it in open_items.items():
+        if it.get("chosen") is not None and it.get("options"):
+            name = it["options"][it["chosen"]]["remote_path"].replace("\\", "/").rsplit("/", 1)[-1]
+            by_file[name.lower()] = k
+
+    def match(artist: str, title: str, filename: str) -> str | None:
+        if filename.lower() in by_file:
+            return by_file[filename.lower()]
+        a, t = _match_key(artist, title)
+        for k, it in open_items.items():
+            wa, wt = _match_key(it["artist"], it["title"])
+            if wt == t and wa and a and (wa in a or a in wa):      # "DJ Unk" vs "Unk"
+                return k
+        return None
+
     dest_root = library_dest()
     plan, skipped = [], []
     for t in report["tracks"]:
-        apr_key = wanted.get(_match_key(t["artist"], t["title"]))
+        source = src / t["file"]
+        apr_key = match(t["artist"], t["title"], source.name)
         ok_status = t["status"] == "approved" or (t["status"] == "unexpected" and (apr_key or include_unexpected))
         if not ok_status:
             skipped.append({"file": t["file"], "why": t["status"],
                             **({"have": t["possible_duplicate"]} if t["possible_duplicate"] else {})})
             continue
-        source = src / t["file"]
         artist = _sanitize(t["artist"] or source.parent.parent.name)
         album = _sanitize(t["album"] or source.parent.name)
-        dest = _unique(dest_root / artist / album / source.name)
+        target = dest_root / artist / album / source.name
+        if target.exists() and target.stat().st_size == source.stat().st_size:
+            skipped.append({"file": t["file"], "why": "already ingested", "have": str(target.relative_to(dest_root.parent))})
+            continue
+        dest = _unique(target)
         plan.append({"file": t["file"], "to": str(dest.relative_to(dest_root.parent)), "apr_key": apr_key,
                      "_src": source, "_dest": dest})
     if not dry_run:

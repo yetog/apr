@@ -141,6 +141,31 @@ class LoopTests(unittest.TestCase):
         self.assertFalse((self.root / "DJ Library/A/LP/02 Owned.flac").exists())
         self.assertEqual(loop.view()["counts"]["ingested"], 1)
         self.assertIn("ADDED", (self.root / "ingest_log.txt").read_text())
+        # running again never makes "_1" copies of what is already there
+        report["tracks"][0]["status"] = "approved"
+        with mock.patch.object(toolkit, "intake_check", lambda folder: report):
+            again = loop.ingest(str(self.root / "downloads"), dry_run=False)
+        self.assertEqual(again["ingest"], [])
+        self.assertEqual(again["skipped"][0]["why"], "already ingested")
+        self.assertFalse((self.root / "DJ Library/A/LP/01 Song_1.flac").exists())
+
+    def test_ingest_matches_queued_file_despite_artist_tags(self):
+        inbox = self.root / "downloads" / "Crate Gang"
+        inbox.mkdir(parents=True)
+        (inbox / "Unk - Walk It Out (Wingman) (Clean - 80bpm).mp3").write_bytes(b"audio")
+        loop.add([{"artist": "DJ Unk", "title": "Walk It Out (Clean)"}], "t")
+        state = loop.load()
+        opt = option("p1")
+        opt["remote_path"] = "Music\\Crate Gang\\Unk - Walk It Out (Wingman) (Clean - 80bpm).mp3"
+        state["items"]["DJ Unk — Walk It Out (Clean)"].update(status="downloaded", options=[opt], chosen=0)
+        loop.save(state)
+        report = {"counts": {}, "tracks": [{"file": "Crate Gang/Unk - Walk It Out (Wingman) (Clean - 80bpm).mp3",
+                                            "status": "unexpected", "artist": "Unk",
+                                            "title": "Walk It Out (Wingman) (Clean - 80bpm)", "album": "Crate Gang",
+                                            "possible_duplicate": ""}]}
+        with mock.patch.object(toolkit, "intake_check", lambda folder: report):
+            plan = loop.ingest(str(self.root / "downloads"))
+        self.assertEqual(plan["ingest"][0]["apr_key"], "DJ Unk — Walk It Out (Clean)")
 
 
 class SpotifyTests(unittest.TestCase):
