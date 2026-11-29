@@ -102,10 +102,20 @@ def search(limit: int = 5, keys: list[str] | None = None, client: Any = None) ->
     """Search Soulseek for `wanted` items (about 15-30 s each). Stores up to 4 ranked options per item."""
     state = load()
     todo = [k for k, it in state["items"].items() if it["status"] == "wanted" and (not keys or k in keys)]
-    done = []
+    done, stopped = [], None
     for k in todo[:max(1, min(int(limit), 25))]:
         it = state["items"][k]
-        res = toolkit.soulseek_search(it["artist"], it["title"], it["album"], max_queries=2, client=client)
+        try:
+            res = toolkit.soulseek_search(it["artist"], it["title"], it["album"], max_queries=2, client=client)
+        except toolkit.ToolkitError:
+            raise
+        except Exception as exc:
+            # slskd/Soulseek refusing searches (409, errors) usually means throttling: stop, try later.
+            stopped = f"stopped at {k}: {str(exc)[:160]}"
+            it["note"] = "search failed, will retry"
+            save(state)
+            break
+        it.pop("note", None)
         it["searched"] = _now()
         if res["already_in_library"]:
             it["status"] = "owned"
@@ -115,7 +125,9 @@ def search(limit: int = 5, keys: list[str] | None = None, client: Any = None) ->
             it["status"] = "not_found"
         done.append({"key": k, "status": it["status"], "best": res["options"][0]["quality"] if res["options"] else None})
         save(state)          # keep progress if a later search fails
-    return {"searched": done, "still_wanted": len(todo) - len(done)}
+    return {"searched": done, "still_wanted": len(todo) - len(done),
+            **({"stopped": stopped, "hint": "Soulseek may be throttling searches; the nightly run will try again"}
+               if stopped else {})}
 
 
 # ── Queue / refresh / retry (writes: queues transfers in slskd) ─────────────
@@ -132,10 +144,24 @@ def queue(keys: list[str], option: int = 0, client: Any = None) -> dict[str, Any
         if n >= len(it["options"]):
             out.append({"key": k, "queued": False, "why": "no such option"})
             continue
-        o = it["options"][n]
-        toolkit.soulseek_download(o["username"], o["remote_path"], o["size_bytes"], client=client)
-        it.update(status="queued", chosen=n, queued=_now())
-        out.append({"key": k, "queued": True, "from": o["username"], "file": o["file"], "quality": o["quality"]})
+        # A peer that went offline since the search can't be reached: fall through to the next backup.
+        unreachable = []
+        for m in range(n, len(it["options"])):
+            o = it["options"][m]
+            try:
+                toolkit.soulseek_download(o["username"], o["remote_path"], o["size_bytes"], client=client)
+            except toolkit.ToolkitError:
+                raise
+            except Exception as exc:
+                unreachable.append({"username": o["username"], "error": str(exc)[:160]})
+                continue
+            it.update(status="queued", chosen=m, queued=_now())
+            out.append({"key": k, "queued": True, "from": o["username"], "file": o["file"], "quality": o["quality"],
+                        **({"skipped_unreachable": unreachable} if unreachable else {})})
+            break
+        else:
+            out.append({"key": k, "queued": False, "why": "every option's peer was unreachable",
+                        "unreachable": unreachable})
     save(state)
     return {"results": out}
 

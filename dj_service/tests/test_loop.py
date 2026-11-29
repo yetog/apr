@@ -15,11 +15,13 @@ def option(user, n=0):
 
 class FakeSlskd:
     def __init__(self):
-        self.enqueued, self.states = [], {}
+        self.enqueued, self.states, self.offline = [], {}, set()
         outer = self
 
         class Transfers:
             def enqueue(self, user, files):
+                if user in outer.offline:
+                    raise RuntimeError('500 Server Error: "The wait timed out after 5000 milliseconds"')
                 outer.enqueued.append((user, files[0]["filename"]))
 
             def get_all_downloads(self):
@@ -76,6 +78,34 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(self.slskd.enqueued[-1], ("p2", "Music\\A\\song1.flac"))
         self.slskd.states[("p2", "Music\\A\\song1.flac")] = "Completed, Succeeded"
         self.assertEqual(loop.refresh()["changes"][0]["now"], "downloaded")
+
+    def test_search_stops_cleanly_when_refused(self):
+        loop.add([{"artist": "A", "title": "One"}, {"artist": "B", "title": "Two"}], "t")
+
+        def refuse(*a, **k):
+            raise RuntimeError("409 Client Error: Conflict for url: http://localhost:5030/api/v0/searches")
+        with mock.patch.object(toolkit, "soulseek_search", refuse):
+            r = loop.search(limit=5)
+        self.assertIn("409", r["stopped"])
+        self.assertEqual(r["searched"], [])
+        self.assertEqual(loop.view()["counts"]["wanted"], 2)          # nothing lost, retried later
+
+    def test_queue_skips_offline_peer(self):
+        loop.add([{"artist": "A", "title": "Song"}], "t")
+        results = {"already_in_library": False, "options": [option("gone", 0), option("p2", 1)]}
+        with mock.patch.object(toolkit, "soulseek_search", lambda *a, **k: results):
+            loop.search()
+        self.slskd.offline.add("gone")
+        r = loop.queue(["A — Song"])["results"][0]
+        self.assertTrue(r["queued"])
+        self.assertEqual(r["from"], "p2")
+        self.assertEqual(r["skipped_unreachable"][0]["username"], "gone")
+        self.slskd.offline.add("p2")
+        loop.add([{"artist": "B", "title": "Other"}], "t")
+        with mock.patch.object(toolkit, "soulseek_search", lambda *a, **k: results):
+            loop.search()
+        self.assertFalse(loop.queue(["B — Other"])["results"][0]["queued"])
+        self.assertEqual(loop.view()["counts"]["found"], 1)        # still found, can be retried later
 
     def test_ingest_dry_run_then_copy(self):
         inbox = self.root / "downloads" / "Album Dir"
