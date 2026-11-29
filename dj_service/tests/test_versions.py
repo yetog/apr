@@ -70,10 +70,10 @@ class SeratoSnapshotTests(unittest.TestCase):
         con.execute(f"PRAGMA user_version={version}")
         con.execute("CREATE TABLE asset (id INTEGER, artist TEXT, name TEXT, album TEXT, genre TEXT, key TEXT,"
                     " bpm REAL, length_sec REAL, format TEXT, color INTEGER, dj_play_count INTEGER,"
-                    " is_missing INTEGER, type TEXT)")
-        con.executemany("INSERT INTO asset VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", [
-            (1, "A", "Song (Clean)", "", "", "8A", 90, 200, "mp3", 0xFFFF9999, 3, 0, "audio"),
-            (2, "B", "Stream", "", "", "", 0, 200, "streaming", 0, 0, 0, "audio"),
+                    " is_missing INTEGER, type TEXT, time_added INTEGER)")
+        con.executemany("INSERT INTO asset VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [
+            (1, "A", "Song (Clean)", "", "", "8A", 90, 200, "mp3", 0xFFFF9999, 3, 0, "audio", 0),
+            (2, "B", "Stream", "", "", "", 0, 200, "streaming", 0, 0, 0, "audio", 0),
         ])
         con.commit()
         con.close()

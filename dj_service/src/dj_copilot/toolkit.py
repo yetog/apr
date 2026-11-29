@@ -240,6 +240,9 @@ def soulseek_search(artist: str, title: str, album: str = "", max_queries: int =
             "size_mb": round((f.get("size") or 0) / 1e6, 1),
             "length_s": f.get("length"),
             "score": o["score"],
+            # what soulseek_download needs, exactly as the peer shared it
+            "remote_path": f.get("filename", o["path"]),
+            "size_bytes": f.get("size") or 0,
         }
 
     return {
@@ -250,3 +253,54 @@ def soulseek_search(artist: str, title: str, album: str = "", max_queries: int =
         "queries": tried,
         "options": [show(o) for o in options[:max(1, min(int(max_options), 10))]],
     }
+
+
+# ── 4. Soulseek downloads (writes: queues a transfer in slskd) ───────────────
+
+def _client(client: Any = None) -> tuple[Any, ModuleType]:
+    sd = load_script("search_and_download")
+    if client is None:
+        key, _ = _slskd_key(sd)
+        client = sd.slskd_api.SlskdClient(sd.SLSKD_URL, api_key=key)
+    return client, sd
+
+
+def soulseek_download(username: str, remote_path: str, size_bytes: int, client: Any = None) -> dict[str, Any]:
+    """Queue ONE file chosen from soulseek_search results. Lands in slskd's downloads folder;
+    nothing enters the library until it passes intake_check and is ingested."""
+    client, sd = _client(client)
+    ext = Path(remote_path.replace("\\", "/")).suffix.lower()
+    if ext not in sd.LOSSLESS_EXTS | sd.LOSSY_EXTS:
+        raise ToolkitError(f"Not an audio file: {remote_path}")
+    if not username.strip() or int(size_bytes) <= 0:
+        raise ToolkitError("username and size_bytes (from soulseek_search) are required")
+    _quiet(client.transfers.enqueue, username, [{"filename": remote_path, "size": int(size_bytes)}])
+    return {"queued": True, "username": username, "file": "/".join(remote_path.replace("\\", "/").split("/")[-2:]),
+            "size_mb": round(int(size_bytes) / 1e6, 1),
+            "next": "check soulseek_downloads, then intake_check on the slskd downloads folder"}
+
+
+def soulseek_downloads(state: str = "active", limit: int = 30, client: Any = None) -> dict[str, Any]:
+    """Transfers in slskd: active (queued/in progress), completed, failed, or all."""
+    client, sd = _client(client)
+    groups = {"active": ("Queued", "Initializing", "InProgress", "Requested"),
+              "completed": ("Succeeded",), "failed": sd.FAILED_STATES, "all": ("",)}
+    if state not in groups:
+        raise ToolkitError(f"state must be one of: {', '.join(groups)}")
+    rows, counts = [], {"active": 0, "completed": 0, "failed": 0}
+    for user in _quiet(client.transfers.get_all_downloads) or []:
+        for d in user.get("directories", []):
+            for f in d.get("files", []):
+                st = f.get("state", "")
+                for k in ("active", "completed", "failed"):
+                    if any(s in st for s in groups[k]):
+                        counts[k] += 1
+                        break
+                if any(s in st for s in groups[state]):
+                    rows.append({"username": f.get("username", user.get("username")),
+                                 "file": "/".join(str(f.get("filename", "")).replace("\\", "/").split("/")[-2:]),
+                                 "state": st, "percent": round(f.get("percentComplete") or 0),
+                                 "size_mb": round((f.get("size") or 0) / 1e6, 1),
+                                 "requested": f.get("requestedAt") or f.get("enqueuedAt")})
+    rows.sort(key=lambda r: r["requested"] or "", reverse=True)
+    return {"counts": counts, "state": state, "transfers": rows[:max(1, min(int(limit), 200))]}

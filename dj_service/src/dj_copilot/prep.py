@@ -1,0 +1,190 @@
+"""Daily prep report: what came in, what needs attention, and new tracks analysed with cue proposals.
+
+Run by hand (`apr-dj prep`) or nightly (`apr-dj prep --install-schedule`). Read-only towards the
+library, Serato and downloads: it only writes the report and the analysis cache.
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from . import analysis, cues, matching, serato, toolkit, versions
+
+
+def reports_dir() -> Path:
+    return Path(os.environ.get("APR_DJ_REPORTS", str(Path.home() / ".apr-dj/reports"))).expanduser()
+
+
+def default_inbox() -> Path:
+    return Path(os.environ.get("APR_DJ_INBOX", str(Path.home() / "Music/slskd/downloads"))).expanduser()
+
+
+def _try(fn, *args, **kwargs) -> tuple[Any, str | None]:
+    try:
+        return fn(*args, **kwargs), None
+    except Exception as exc:  # one failing section must not sink the whole report
+        return None, f"{type(exc).__name__}: {exc}"
+
+
+def worth_analysing(t: dict[str, Any]) -> bool:
+    """Skip your own recordings, long DJ sets / mixes, and untagged files."""
+    title = (t.get("title") or "").lower()
+    if title.startswith("serato recording") or not (t.get("artist") or "").strip():
+        return False
+    return 60 <= (t.get("length_sec") or 0) <= 12 * 60
+
+
+def pick_tracks_to_analyse(tracks: list[dict[str, Any]], con, limit: int, new_days: int = 30) -> list[dict[str, Any]]:
+    """Newest additions first, then coloured tracks by play count; only files on disk, not yet analysed."""
+    cutoff = time.time() - new_days * 86400
+    new = sorted((t for t in tracks if (t.get("time_added") or 0) >= cutoff), key=lambda t: -(t.get("time_added") or 0))
+    coloured = sorted((t for t in tracks if matching.COLORS.get(t.get("color") or 0, "other") in
+                       ("red", "green", "blue", "cyan", "pink")), key=lambda t: -(t.get("plays") or 0))
+    picked, seen = [], set()
+    for t in new + coloured:
+        if len(picked) >= limit or t["id"] in seen or t.get("is_missing") or not worth_analysing(t):
+            continue
+        seen.add(t["id"])
+        info = serato.track_info(con, t["id"])
+        if not info or not info["path"] or not Path(info["path"]).is_file():
+            continue
+        if analysis.load_raw(info["path"]) is not None:
+            continue
+        picked.append({**t, "path": info["path"], "reason": "new" if t in new else "coloured, most played"})
+    return picked
+
+
+def run(inbox: Path | None = None, analyse_limit: int = 10, budget_minutes: float = 60) -> dict[str, Any]:
+    started = time.time()
+    inbox = inbox or default_inbox()
+    report: dict[str, Any] = {"date": datetime.now().strftime("%Y-%m-%d %H:%M"), "errors": {}}
+
+    if inbox.is_dir():
+        intake, err = _try(toolkit.intake_check, str(inbox))
+        if err:
+            report["errors"]["intake"] = err
+        else:
+            report["intake"] = {"folder": str(inbox), "counts": intake["counts"],
+                                "approved": [f"{t['artist']} - {t['title']}" for t in intake["tracks"] if t["status"] == "approved"],
+                                "duplicates": [f"{t['artist']} - {t['title']}  (have: {t['possible_duplicate']})"
+                                               for t in intake["tracks"] if t["status"] == "duplicate"]}
+    downloads, err = _try(toolkit.soulseek_downloads, "failed", 10)
+    if err:
+        report["errors"]["soulseek"] = err
+    else:
+        report["soulseek"] = downloads
+
+    con, err = _try(serato.snapshot)
+    if err:
+        report["errors"]["serato"] = err
+        return _finish(report, started)
+    try:
+        tracks = serato.local_tracks(con)
+        week = time.time() - 7 * 86400
+        lv = versions.link_versions(tracks, only="dirty_only", limit=15)
+        report["library"] = {
+            "local_tracks": len(tracks),
+            "added_last_7_days": sum(1 for t in tracks if (t.get("time_added") or 0) >= week),
+            "keys": matching.key_report(tracks),
+            "dirty_only_songs": lv["summary"]["songs_dirty_only"],
+            "dirty_only_examples": [f"{s['artist']} - {s['song']}" for s in lv["songs"]],
+        }
+        queue = pick_tracks_to_analyse(tracks, con, analyse_limit)
+    finally:
+        con.close()
+
+    analysed = []
+    for t in queue:
+        if (time.time() - started) / 60 > budget_minutes:
+            report["analysis_stopped"] = f"time budget of {budget_minutes} min reached"
+            break
+        res, err = _try(analysis.analyze_file, t["path"])
+        if err:
+            analysed.append({"track": f"{t['artist']} - {t['title']}", "error": err})
+            continue
+        pads = cues.propose(res, res["_raw"]["downbeats"])
+        analysed.append({"id": t["id"], "track": f"{t['artist']} - {t['title']}", "why": t["reason"],
+                         "bpm": res["bpm"], "serato_bpm": t.get("bpm"), "key": t.get("key"),
+                         "energy": res.get("track_energy"), "shape": res["shape"],
+                         "cues": [f"{p['pad']} {p['name']} @ bar {p['bar']} ({p['time']}s)" for p in pads if p["time"] is not None]})
+    report["analysed"] = analysed
+    return _finish(report, started)
+
+
+def _finish(report: dict[str, Any], started: float) -> dict[str, Any]:
+    report["minutes"] = round((time.time() - started) / 60, 1)
+    out = reports_dir()
+    out.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y-%m-%d")
+    (out / f"{stamp}.json").write_text(json.dumps(report, indent=1))
+    (out / f"{stamp}.md").write_text(to_markdown(report))
+    (out / "latest.json").write_text(json.dumps(report, indent=1))
+    report["report_file"] = str(out / f"{stamp}.md")
+    return report
+
+
+def to_markdown(r: dict[str, Any]) -> str:
+    L = [f"# DJ prep — {r['date']}", ""]
+    if "intake" in r:
+        c = r["intake"]["counts"]
+        L += ["## New downloads", f"{c['approved']} ready to ingest · {c['duplicate']} already owned · "
+              f"{c['low_quality']} low quality · {c['unexpected']} not on the wanted list", ""]
+        L += [f"- {x}" for x in r["intake"]["approved"][:25]] + [""]
+    if "soulseek" in r:
+        c = r["soulseek"]["counts"]
+        L += ["## Soulseek", f"{c['active']} downloading · {c['completed']} done · {c['failed']} failed", ""]
+        L += [f"- failed: {t['file']} ({t['username']})" for t in r["soulseek"]["transfers"]] + [""]
+    if "library" in r:
+        lib = r["library"]
+        L += ["## Library", f"{lib['local_tracks']} tracks · {lib['added_last_7_days']} added this week · "
+              f"{lib['keys']['no_key']} without a key · {lib['dirty_only_songs']} songs with no clean version", ""]
+        L += [f"- dirty only: {x}" for x in lib["dirty_only_examples"]] + [""]
+    if r.get("analysed"):
+        L += ["## Analysed overnight", ""]
+        for a in r["analysed"]:
+            if "error" in a:
+                L.append(f"- **{a['track']}** — failed: {a['error']}")
+                continue
+            L.append(f"- **{a['track']}** ({a['why']}) — {a['bpm']} BPM (Serato {a['serato_bpm']}), key {a['key']}, "
+                     f"energy {a['energy']}  \n  {a['shape']}  \n  Cues: " + "; ".join(a["cues"]))
+        L.append("")
+    if r.get("analysis_stopped"):
+        L += [f"_{r['analysis_stopped']}_", ""]
+    if r["errors"]:
+        L += ["## Problems", *[f"- {k}: {v}" for k, v in r["errors"].items()], ""]
+    L.append(f"_Took {r['minutes']} min. Nothing in your library, Serato or downloads was changed._")
+    return "\n".join(L)
+
+
+def latest() -> dict[str, Any] | None:
+    f = reports_dir() / "latest.json"
+    return json.loads(f.read_text()) if f.is_file() else None
+
+
+# ── Nightly schedule (macOS launchd) ─────────────────────────────────────────
+
+LABEL = "com.apr-dj.prep"
+
+
+def plist_path() -> Path:
+    return Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist"
+
+
+def plist(executable: str, hour: int, minute: int, env: dict[str, str]) -> str:
+    env_xml = "".join(f"<key>{k}</key><string>{v}</string>" for k, v in env.items())
+    log = Path.home() / ".apr-dj/prep.log"
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>{LABEL}</string>
+<key>ProgramArguments</key><array><string>{executable}</string><string>prep</string></array>
+<key>StartCalendarInterval</key><dict><key>Hour</key><integer>{hour}</integer><key>Minute</key><integer>{minute}</integer></dict>
+<key>EnvironmentVariables</key><dict>{env_xml}</dict>
+<key>StandardOutPath</key><string>{log}</string><key>StandardErrorPath</key><string>{log}</string>
+<key>LowPriorityIO</key><true/><key>Nice</key><integer>10</integer>
+</dict></plist>
+"""

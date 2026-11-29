@@ -55,6 +55,9 @@ import types
 slskd_api = types.SimpleNamespace(SlskdClient=None)
 SLSKD_URL = "http://localhost:5030"
 API_KEY = "from-script"
+LOSSLESS_EXTS = {".flac", ".wav", ".aif", ".aiff"}
+LOSSY_EXTS = {".mp3", ".m4a"}
+FAILED_STATES = ("Errored", "Rejected", "TimedOut", "Cancelled", "Failed")
 def owned_in_library(artist, title): return False
 def build_queries(artist, title, album): return [artist + " " + title, title]
 def wildcard(q): return "*" + q[1:]
@@ -67,10 +70,20 @@ def pick_options(results, artist, title):
 '''
 
 
+TRANSFERS = [{"username": "peer1", "directories": [{"files": [
+    {"filename": "Music\\A\\done.mp3", "state": "Completed, Succeeded", "size": 9_000_000, "percentComplete": 100,
+     "requestedAt": "2026-11-28T10:00:00"},
+    {"filename": "Music\\A\\busy.flac", "state": "InProgress", "size": 30_000_000, "percentComplete": 40,
+     "requestedAt": "2026-11-28T11:00:00"},
+    {"filename": "Music\\A\\bad.mp3", "state": "Completed, Errored", "size": 1, "percentComplete": 3,
+     "requestedAt": "2026-11-28T09:00:00"}]}]}]
+
+
 class FakeClient:
     def __init__(self, answers):
         self.answers, self.queries, self.enqueued = answers, [], []
-        self.transfers = mock.Mock(enqueue=lambda *a, **k: self.enqueued.append(a))
+        self.transfers = mock.Mock(enqueue=lambda *a, **k: self.enqueued.append(a),
+                                   get_all_downloads=lambda: TRANSFERS)
 
     def search(self, q):
         self.queries.append(q)
@@ -172,6 +185,32 @@ class ToolkitTests(unittest.TestCase):
             key, source = toolkit._slskd_key(sd)
             self.assertEqual(key, "from-script")
             self.assertTrue(source.startswith("script"))
+
+    def test_search_returns_what_download_needs(self):
+        client = FakeClient([[{"username": "peer1"}]])
+        opt = toolkit.soulseek_search("Artist", "Song", client=client)["options"][0]
+        self.assertEqual((opt["remote_path"], opt["size_bytes"]), ("Music/Artist/Song.mp3", 9_000_000))
+
+    def test_download_queues_exactly_one_file(self):
+        client = FakeClient([])
+        r = toolkit.soulseek_download("peer1", "Music\\A\\Song.flac", 30_000_000, client=client)
+        self.assertTrue(r["queued"])
+        self.assertEqual(client.enqueued, [("peer1", [{"filename": "Music\\A\\Song.flac", "size": 30_000_000}])])
+        with self.assertRaises(toolkit.ToolkitError):
+            toolkit.soulseek_download("peer1", "Music\\A\\cover.jpg", 100, client=client)
+        with self.assertRaises(toolkit.ToolkitError):
+            toolkit.soulseek_download("peer1", "Music\\A\\Song.mp3", 0, client=client)
+        self.assertEqual(len(client.enqueued), 1)
+
+    def test_downloads_by_state(self):
+        client = FakeClient([])
+        r = toolkit.soulseek_downloads("all", client=client)
+        self.assertEqual(r["counts"], {"active": 1, "completed": 1, "failed": 1})
+        self.assertEqual([t["file"] for t in r["transfers"]], ["A/busy.flac", "A/done.mp3", "A/bad.mp3"])
+        self.assertEqual([t["file"] for t in toolkit.soulseek_downloads("failed", client=client)["transfers"]],
+                         ["A/bad.mp3"])
+        with self.assertRaises(toolkit.ToolkitError):
+            toolkit.soulseek_downloads("bogus", client=client)
 
     def test_server_wraps_errors(self):
         from dj_copilot import server

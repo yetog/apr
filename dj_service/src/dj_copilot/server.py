@@ -1,14 +1,19 @@
 """MCP entrypoint. The audio index is shared with the APR loopback API."""
 from mcp.server import MCPServer
 
-from . import __version__, analysis, cues, mashup, matching, serato, toolkit, versions
+from . import __version__, analysis, cues, mashup, matching, prep, serato, toolkit, versions
 from .library import get_track_features as lookup, list_tracks as search, track_count
 
 mcp = MCPServer("APR DJ Copilot")
 
 CAPABILITIES = ["list_tracks", "get_track_features", "scan_duplicates", "intake_check", "soulseek_search",
-                "link_versions", "analyze_structure", "propose_hot_cues", "harmonic_neighbors", "key_report",
-                "mashup_candidates", "render_mashup"]
+                "soulseek_download", "soulseek_downloads", "link_versions", "analyze_structure",
+                "propose_hot_cues", "harmonic_neighbors", "key_report", "mashup_candidates", "render_mashup",
+                "prep_report"]
+# Everything is read-only towards the music library and Serato. These are the only tools that write:
+WRITES = {"soulseek_download": "queues a download in slskd",
+          "render_mashup": "new WAV in ~/.apr-dj/renders",
+          "prep_report (run=true)": "report files in ~/.apr-dj/reports"}
 
 
 def _safe(fn, *args, **kwargs) -> dict:
@@ -22,7 +27,9 @@ def _safe(fn, *args, **kwargs) -> dict:
 def health_check() -> dict:
     """Check local DJ Copilot status and read-only capabilities."""
     return {"name": "APR DJ Copilot", "version": __version__, "track_count": track_count(),
-            "capabilities": CAPABILITIES, "read_only": True}
+            "capabilities": CAPABILITIES,
+            # read_only = the music library and Serato are never modified; WRITES lists the exceptions
+            "read_only": True, "library_read_only": True, "writes": WRITES}
 
 
 @mcp.tool()
@@ -204,6 +211,30 @@ def render_mashup(vocal_track_id: int, beat_track_id: int, vocal_bar: int | None
         return result
     except (*AUDIO_ERRORS, mashup.MashupError) as exc:
         return {"error": "render_failed", "detail": str(exc)}
+
+
+@mcp.tool()
+def soulseek_download(username: str, remote_path: str, size_bytes: int) -> dict:
+    """Queue ONE file in slskd, using username, remote_path and size_bytes from a soulseek_search option.
+    The file lands in the slskd downloads folder; run intake_check before anything enters the library.
+    Ask the DJ before queueing."""
+    return _safe(toolkit.soulseek_download, username, remote_path, size_bytes)
+
+
+@mcp.tool()
+def soulseek_downloads(state: str = "active", limit: int = 30) -> dict:
+    """slskd transfers by state: active (queued or downloading), completed, failed, or all."""
+    return _safe(toolkit.soulseek_downloads, state, limit)
+
+
+@mcp.tool()
+def prep_report(run: bool = False) -> dict:
+    """The daily prep report (new downloads, failed Soulseek transfers, library health, tracks analysed
+    overnight with cue proposals). By default returns the latest saved report. run=true makes a fresh
+    quick report now without overnight analysis."""
+    if run:
+        return prep.run(analyse_limit=0)
+    return prep.latest() or {"error": "no_report_yet", "detail": "Run `apr-dj prep` or schedule it nightly."}
 
 
 def main() -> None:

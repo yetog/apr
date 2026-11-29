@@ -67,7 +67,7 @@ def local_tracks(con: sqlite3.Connection) -> list[dict[str, Any]]:
     """Local audio files only (streaming entries skipped)."""
     rows = con.execute(
         """SELECT id, artist, name AS title, album, genre, key, bpm, length_sec, format,
-                  color & 16777215 AS color, dj_play_count AS plays, is_missing
+                  color & 16777215 AS color, dj_play_count AS plays, is_missing, time_added
            FROM asset WHERE type = 'audio' AND IFNULL(format, '') <> 'streaming'"""
     ).fetchall()
     return [dict(r) for r in rows]
