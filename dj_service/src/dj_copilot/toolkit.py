@@ -214,6 +214,7 @@ def soulseek_search(artist: str, title: str, album: str = "", max_queries: int =
     if client is None:
         key, key_source = _slskd_key(sd)
         client = sd.slskd_api.SlskdClient(sd.SLSKD_URL, api_key=key)
+    ensure_online(client)
 
     owned = bool(_quiet(sd.owned_in_library, artist, title))
     queries = sd.build_queries(artist, title, album)
@@ -265,10 +266,42 @@ def _client(client: Any = None) -> tuple[Any, ModuleType]:
     return client, sd
 
 
+class SlskdOffline(ToolkitError):
+    """slskd is up but not logged in to the Soulseek network."""
+
+
+OFFLINE_HINT = ("slskd isn't logged in to Soulseek right now (state: {state}). Common causes: the same username "
+                "is logged in elsewhere (SoulseekQt, a phone app, another computer) and kicked it off, or slskd is "
+                "reconnecting. Try again in a minute; see slskd_status.")
+
+
+def slskd_status(client: Any = None) -> dict[str, Any]:
+    client, _ = _client(client)
+    server = client.server.state()
+    try:
+        version = client.application.state().get("version", {})
+    except Exception:
+        version = {}
+    return {"logged_in": bool(server.get("isLoggedIn")), "state": server.get("state"),
+            "version": version.get("current"), "latest": version.get("latest"),
+            "update_available": version.get("isUpdateAvailable")}
+
+
+def ensure_online(client: Any) -> None:
+    """Refuse early with a clear reason instead of timing out against a disconnected slskd."""
+    server_api = getattr(client, "server", None)
+    if server_api is None or not hasattr(server_api, "state"):
+        return                                   # test doubles / older clients
+    state = server_api.state()
+    if not state.get("isLoggedIn"):
+        raise SlskdOffline(OFFLINE_HINT.format(state=state.get("state")))
+
+
 def soulseek_download(username: str, remote_path: str, size_bytes: int, client: Any = None) -> dict[str, Any]:
     """Queue ONE file chosen from soulseek_search results. Lands in slskd's downloads folder;
     nothing enters the library until it passes intake_check and is ingested."""
     client, sd = _client(client)
+    ensure_online(client)
     ext = Path(remote_path.replace("\\", "/")).suffix.lower()
     if ext not in sd.LOSSLESS_EXTS | sd.LOSSY_EXTS:
         raise ToolkitError(f"Not an audio file: {remote_path}")

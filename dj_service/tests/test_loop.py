@@ -79,6 +79,18 @@ class LoopTests(unittest.TestCase):
         self.slskd.states[("p2", "Music\\A\\song1.flac")] = "Completed, Succeeded"
         self.assertEqual(loop.refresh()["changes"][0]["now"], "downloaded")
 
+    def test_offline_slskd_refuses_early_with_reason(self):
+        self.slskd.server = mock.Mock(state=lambda: {"isLoggedIn": False, "state": "Disconnecting"})
+        loop.add([{"artist": "A", "title": "Song"}], "t")
+        state = loop.load()
+        state["items"]["A — Song"].update(status="found", options=[option("p1")], chosen=0)
+        loop.save(state)
+        with self.assertRaises(toolkit.SlskdOffline) as ctx:
+            loop.queue(["A — Song"])
+        self.assertIn("logged in elsewhere", str(ctx.exception))
+        self.assertEqual(self.slskd.enqueued, [])
+        self.assertEqual(loop.view()["counts"]["found"], 1)
+
     def test_search_stops_cleanly_when_refused(self):
         loop.add([{"artist": "A", "title": "One"}, {"artist": "B", "title": "Two"}], "t")
 

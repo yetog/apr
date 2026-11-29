@@ -11,7 +11,7 @@ CAPABILITIES = ["list_tracks", "get_track_features", "scan_duplicates", "intake_
                 "propose_hot_cues", "harmonic_neighbors", "key_report", "mashup_candidates", "render_mashup",
                 "prep_report", "spotify_playlists", "spotify_missing", "wanted_list", "wanted_add",
                 "wanted_add_clean_versions", "wanted_search", "wanted_queue", "wanted_refresh",
-                "soulseek_retry_failed", "ingest_downloads"]
+                "soulseek_retry_failed", "ingest_downloads", "slskd_status"]
 # Existing music files and Serato are never modified or deleted. These are the only tools that write:
 WRITES = {"soulseek_download / wanted_queue / wanted_refresh(retry)": "queue downloads in slskd",
           "ingest_downloads (dry_run=false)": "copies new files into ~/Music/DJ Library",
@@ -224,6 +224,13 @@ def soulseek_download(username: str, remote_path: str, size_bytes: int) -> dict:
     The file lands in the slskd downloads folder; run intake_check before anything enters the library.
     Ask the DJ before queueing."""
     return _safe(toolkit.soulseek_download, username, remote_path, size_bytes)
+
+
+@mcp.tool()
+def slskd_status() -> dict:
+    """Is slskd logged in to Soulseek right now, and is an update available? Check this first when
+    searches or downloads fail: the same username logged in elsewhere (e.g. SoulseekQt) kicks slskd off."""
+    return _safe(toolkit.slskd_status)
 
 
 @mcp.tool()
