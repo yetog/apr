@@ -1,7 +1,7 @@
 """MCP entrypoint. The audio index is shared with the APR loopback API."""
 from mcp.server import MCPServer
 
-from . import __version__, analysis, cues, mashup, matching, prep, serato, toolkit, versions
+from . import __version__, analysis, cues, loop, mashup, matching, prep, serato, streaming, toolkit, versions
 from .library import get_track_features as lookup, list_tracks as search, track_count
 
 mcp = MCPServer("APR DJ Copilot")
@@ -9,10 +9,15 @@ mcp = MCPServer("APR DJ Copilot")
 CAPABILITIES = ["list_tracks", "get_track_features", "scan_duplicates", "intake_check", "soulseek_search",
                 "soulseek_download", "soulseek_downloads", "link_versions", "analyze_structure",
                 "propose_hot_cues", "harmonic_neighbors", "key_report", "mashup_candidates", "render_mashup",
-                "prep_report"]
-# Everything is read-only towards the music library and Serato. These are the only tools that write:
-WRITES = {"soulseek_download": "queues a download in slskd",
+                "prep_report", "spotify_playlists", "spotify_missing", "wanted_list", "wanted_add",
+                "wanted_add_clean_versions", "wanted_search", "wanted_queue", "wanted_refresh",
+                "soulseek_retry_failed", "ingest_downloads"]
+# Existing music files and Serato are never modified or deleted. These are the only tools that write:
+WRITES = {"soulseek_download / wanted_queue / wanted_refresh(retry)": "queue downloads in slskd",
+          "ingest_downloads (dry_run=false)": "copies new files into ~/Music/DJ Library",
+          "soulseek_retry_failed (dry_run=false)": "re-queues failed downloads from backups",
           "render_mashup": "new WAV in ~/.apr-dj/renders",
+          "wanted_* / spotify_missing(add_to_wanted)": "~/.apr-dj/wanted.json",
           "prep_report (run=true)": "report files in ~/.apr-dj/reports"}
 
 
@@ -233,8 +238,109 @@ def prep_report(run: bool = False) -> dict:
     overnight with cue proposals). By default returns the latest saved report. run=true makes a fresh
     quick report now without overnight analysis."""
     if run:
-        return prep.run(analyse_limit=0)
+        return prep.run(analyse_limit=0, search_limit=0)
     return prep.latest() or {"error": "no_report_yet", "detail": "Run `apr-dj prep` or schedule it nightly."}
+
+
+# ── Spotify (via Serato's synced copy) and the Soulseek loop ────────────────
+
+LOOP_ERRORS = (toolkit.ToolkitError, serato.SeratoError, ValueError, OSError)
+
+
+def _loop(fn, *args, **kwargs) -> dict:
+    try:
+        return fn(*args, **kwargs)
+    except LOOP_ERRORS as exc:
+        return {"error": f"{fn.__name__}_failed", "detail": str(exc)}
+
+
+@mcp.tool()
+def spotify_playlists() -> dict:
+    """Spotify playlists as synced by Serato (no Spotify login needed), with track counts."""
+    def run():
+        con = serato.snapshot(streaming.spotify_db())
+        try:
+            pls = streaming.playlists(con)
+        finally:
+            con.close()
+        return {"playlists": pls, "note": "Serato updates these when it runs with Spotify connected."}
+    return _loop(run)
+
+
+@mcp.tool()
+def spotify_missing(playlist: str = "", only_new: bool = False, add_to_wanted: bool = False, limit: int = 100) -> dict:
+    """Tracks in your Spotify playlists (name contains `playlist`; empty = all) that you don't own locally
+    in any version. only_new = not seen by APR before. add_to_wanted puts them on the wanted list."""
+    def run():
+        r = streaming.missing(_library_tracks(), playlist, only_new)
+        if add_to_wanted:
+            r["wanted"] = loop.add(r["tracks"], source=f"spotify:{playlist or 'all'}")
+        r["tracks"] = r["tracks"][:max(1, min(int(limit), 1000))]
+        return r
+    return _loop(run)
+
+
+@mcp.tool()
+def wanted_list(status: str = "", limit: int = 50) -> dict:
+    """The wanted list with counts per status (wanted, found, not_found, owned, queued, downloaded, failed,
+    ingested). Items with status 'found' include their numbered Soulseek options."""
+    return _loop(loop.view, status, limit)
+
+
+@mcp.tool()
+def wanted_add(tracks: list[dict], source: str = "manual") -> dict:
+    """Add tracks to the wanted list: [{"artist": ..., "title": ..., "album": optional}]."""
+    return _loop(loop.add, tracks, source)
+
+
+@mcp.tool()
+def wanted_add_clean_versions() -> dict:
+    """Add a clean version of every song you only own dirty versions of."""
+    def run():
+        tracks = _library_tracks()
+        lv = versions.link_versions(tracks, only="dirty_only", limit=200)
+        by_id = {t["id"]: t for t in tracks}
+        todo = []
+        for s in lv["songs"]:
+            t = by_id[s["versions"][0]["id"]]
+            core = versions.parse_title(t["title"] or "", t["artist"] or "")["core"]
+            todo.append({"artist": (t["artist"] or "").strip(), "title": f"{core.title()} (Clean)"})
+        return {**loop.add(todo, source="clean versions"), "songs": [f"{x['artist']} - {x['title']}" for x in todo]}
+    return _loop(run)
+
+
+@mcp.tool()
+def wanted_search(limit: int = 5, keys: list[str] | None = None) -> dict:
+    """Search Soulseek for wanted items (15-30 s each, max 25 per call). Read-only: stores ranked options
+    to review with wanted_list(status="found"). Nothing is downloaded."""
+    return _loop(loop.search, limit, keys)
+
+
+@mcp.tool()
+def wanted_queue(keys: list[str], option: int = 0) -> dict:
+    """Download chosen wanted items (keys from wanted_list) using option n (default best). Ask the DJ first."""
+    return _loop(loop.queue, keys, option)
+
+
+@mcp.tool()
+def wanted_refresh(retry: bool = False) -> dict:
+    """Update queued items from slskd (downloaded / failed). retry=True re-queues failed items from their
+    next backup option (this downloads: ask first)."""
+    return _loop(loop.refresh, retry)
+
+
+@mcp.tool()
+def soulseek_retry_failed(dry_run: bool = True, stalled_hours: float = 24) -> dict:
+    """Retry failed or stuck downloads from your search_and_download.py history using its backup sources.
+    dry_run=true only reports the plan; false re-queues (ask first)."""
+    return _loop(loop.retry_legacy, dry_run, stalled_hours)
+
+
+@mcp.tool()
+def ingest_downloads(folder: str = "", dry_run: bool = True, include_unexpected: bool = False) -> dict:
+    """Copy approved downloads (good bitrate, not owned, on a wanted list) into ~/Music/DJ Library/Artist/Album.
+    dry_run=true (default) shows the plan; false copies. Originals are kept; nothing is deleted."""
+    return _loop(loop.ingest, folder, dry_run, include_unexpected)
 
 
 def main() -> None:

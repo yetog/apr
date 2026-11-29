@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import analysis, cues, matching, serato, toolkit, versions
+from . import analysis, cues, loop, matching, serato, streaming, toolkit, versions
 
 
 def reports_dir() -> Path:
@@ -58,7 +58,39 @@ def pick_tracks_to_analyse(tracks: list[dict[str, Any]], con, limit: int, new_da
     return picked
 
 
-def run(inbox: Path | None = None, analyse_limit: int = 10, budget_minutes: float = 60) -> dict[str, Any]:
+def soulseek_loop(local_tracks: list[dict[str, Any]], errors: dict[str, str], search_limit: int) -> dict[str, Any]:
+    """Nightly, never downloads: refresh queued items, add new Spotify tracks you don't own, search a few."""
+    out: dict[str, Any] = {}
+    refreshed, err = _try(loop.refresh, False)
+    if err:
+        errors["wanted_refresh"] = err
+    else:
+        out["status_changes"] = refreshed["changes"]
+    first_time = not streaming.seen_path().is_file()
+    new, err = _try(streaming.missing, local_tracks, "", not first_time, True)
+    if err:
+        errors["spotify"] = err
+    elif first_time:
+        out["spotify"] = f"baseline set: {new['tracks_checked']} playlist tracks noted; new additions are picked up from tomorrow"
+    else:
+        added = loop.add(new["tracks"], source="spotify (new)")
+        out["spotify"] = f"{new['missing']} new playlist tracks you don't own; {added['added']} added to the wanted list"
+        out["spotify_new"] = [f"{t['artist']} - {t['title']}  ({t['playlist']})" for t in new["tracks"][:30]]
+    if search_limit:
+        searched, err = _try(loop.search, search_limit)
+        if err:
+            errors["wanted_search"] = err
+        else:
+            out["searched"] = searched["searched"]
+    out["counts"] = loop.view(limit=1)["counts"]
+    plan, err = _try(loop.ingest, "", True)
+    if not err:
+        out["ready_to_ingest"] = [p["to"] for p in plan["ingest"]]
+    return out
+
+
+def run(inbox: Path | None = None, analyse_limit: int = 10, budget_minutes: float = 60,
+        search_limit: int = 8) -> dict[str, Any]:
     started = time.time()
     inbox = inbox or default_inbox()
     report: dict[str, Any] = {"date": datetime.now().strftime("%Y-%m-%d %H:%M"), "errors": {}}
@@ -84,6 +116,7 @@ def run(inbox: Path | None = None, analyse_limit: int = 10, budget_minutes: floa
         return _finish(report, started)
     try:
         tracks = serato.local_tracks(con)
+        report["loop"] = soulseek_loop(tracks, report["errors"], search_limit)
         week = time.time() - 7 * 86400
         lv = versions.link_versions(tracks, only="dirty_only", limit=15)
         report["library"] = {
@@ -138,6 +171,22 @@ def to_markdown(r: dict[str, Any]) -> str:
         c = r["soulseek"]["counts"]
         L += ["## Soulseek", f"{c['active']} downloading · {c['completed']} done · {c['failed']} failed", ""]
         L += [f"- failed: {t['file']} ({t['username']})" for t in r["soulseek"]["transfers"]] + [""]
+    if "loop" in r:
+        lp = r["loop"]
+        c = lp.get("counts", {})
+        L += ["## Wanted list", " · ".join(f"{v} {k.replace('_', ' ')}" for k, v in c.items() if v), ""]
+        if lp.get("spotify"):
+            L += [f"Spotify: {lp['spotify']}", ""] + [f"- {x}" for x in lp.get("spotify_new", [])] + [""]
+        found = [s for s in lp.get("searched", []) if s["status"] == "found"]
+        if found:
+            L += ["Found on Soulseek, waiting for your OK (ask: \"show my found wanted tracks\"):"]
+            L += [f"- {s['key']} — best: {s['best']}" for s in found] + [""]
+        for ch in lp.get("status_changes", []):
+            L.append(f"- {ch['key']}: {ch['now']}" + (f" ({ch.get('why')})" if ch.get("why") else ""))
+        if lp.get("ready_to_ingest"):
+            L += ["", f"{len(lp['ready_to_ingest'])} downloads ready to copy into DJ Library (ask: \"ingest my downloads\"):"]
+            L += [f"- {x}" for x in lp["ready_to_ingest"][:20]]
+        L.append("")
     if "library" in r:
         lib = r["library"]
         L += ["## Library", f"{lib['local_tracks']} tracks · {lib['added_last_7_days']} added this week · "
@@ -156,7 +205,7 @@ def to_markdown(r: dict[str, Any]) -> str:
         L += [f"_{r['analysis_stopped']}_", ""]
     if r["errors"]:
         L += ["## Problems", *[f"- {k}: {v}" for k, v in r["errors"].items()], ""]
-    L.append(f"_Took {r['minutes']} min. Nothing in your library, Serato or downloads was changed._")
+    L.append(f"_Took {r['minutes']} min. Nothing was downloaded, and nothing in your library or Serato was changed._")
     return "\n".join(L)
 
 

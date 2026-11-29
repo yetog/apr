@@ -30,7 +30,10 @@ class PrepTests(unittest.TestCase):
         con.commit()
         con.close()
         self.env = mock.patch.dict(os.environ, {"APR_SERATO_DB": str(db), "APR_DJ_REPORTS": str(root / "reports"),
-                                                "APR_DJ_INBOX": str(root / "no-inbox"), "APR_DJ_TOOLS_DIR": ""})
+                                                "APR_DJ_INBOX": str(root / "no-inbox"), "APR_DJ_TOOLS_DIR": "",
+                                                "APR_DJ_WANTED": str(root / "wanted.json"),
+                                                "APR_DJ_SPOTIFY_SEEN": str(root / "seen.json"),
+                                                "APR_SERATO_SPOTIFY_DB": str(root / "none.sqlite")})
         self.env.start()
         toolkit.reset_cache()
 
@@ -47,7 +50,7 @@ class PrepTests(unittest.TestCase):
         self.assertEqual(r["analysed"], [])                     # files don't exist: nothing to analyse
         md = Path(r["report_file"]).read_text()
         self.assertIn("# DJ prep", md)
-        self.assertIn("Nothing in your library", md)
+        self.assertIn("nothing in your library", md)
         self.assertEqual(prep.latest()["library"]["local_tracks"], 2)
 
     def test_plist_is_valid(self):

@@ -99,6 +99,21 @@ The track is decoded to a temporary WAV with ffmpeg (the original is only read).
 
 `analyze_structure` also reports energy 1–10 per section, a track energy estimate and the first vocal bar.
 
+## Spotify and the Soulseek loop
+
+Serato syncs your Spotify playlists into `spotify.sqlite`; APR reads a snapshot of it, so **no Spotify login is needed**. Serato records when it synced a track, not when you added it, so "new" means "not seen by APR before" (`~/.apr-dj/spotify_seen.json`).
+
+| Tool | What it does | Writes |
+| --- | --- | --- |
+| `spotify_playlists`, `spotify_missing` | Your synced playlists; tracks you don't own in any version (checks Serato **and** your folders) | Wanted list, if `add_to_wanted` |
+| `wanted_list`, `wanted_add`, `wanted_add_clean_versions` | The wanted list (`~/.apr-dj/wanted.json`): wanted → found / not found / owned → queued → downloaded / failed → ingested | Wanted list |
+| `wanted_search` | Searches Soulseek with your ranking rules and stores up to 4 options per track | Nothing on Soulseek |
+| `wanted_queue`, `wanted_refresh(retry)` | Download your pick; follow progress; on failure move to the next backup | Queues downloads |
+| `soulseek_retry_failed` | Your script's own retry over its history (dry run by default) | Queues downloads |
+| `ingest_downloads` | Copies approved downloads into `~/Music/DJ Library/Artist/Album` (dry run by default; originals kept, logged to `~/Music/ingest_log.txt`) | New files in DJ Library |
+
+The nightly prep refreshes download status, adds new Spotify tracks you don't own to the wanted list, searches up to 8 of them and lists what's ready to ingest. **It never downloads or copies**: you approve those.
+
 ## Under the hood
 
 `library.py` is the **shared service** backed by SQLite. `server.py` translates requests from AI clients into Python calls; `api.py` translates localhost browser requests into the same Python calls. The browser does not directly connect to the MCP stdio server.

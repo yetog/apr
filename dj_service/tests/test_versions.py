@@ -36,6 +36,12 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(label("Wu Tang Clan - CREAM (Dirty8Mix) [BPM 90]", "WU TANG CLAN"),
                          ("cream", "intro dirty"))
 
+    def test_title_word_is_not_a_tag_when_brackets_tag_it(self):
+        self.assertEqual(label("Let's Get Dirty (Clean)"), ("lets get dirty", "clean"))
+        self.assertEqual(label("LETS GET DIRTY (DIRTY8MIX)"), ("lets get dirty", "intro dirty"))
+        self.assertEqual(label("HOT IN HERRE CLEAN"), ("hot in herre", "clean"))
+        self.assertEqual(label("Intro"), ("intro", "original"))
+
     def test_first_artist(self):
         self.assertEqual(versions.first_artist("Chris Brown ft. Lil Wayne"), "chris brown")
         self.assertEqual(versions.first_artist("TRAVIS PORTER..TYGA"), "travis porter")

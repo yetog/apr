@@ -53,9 +53,14 @@ def parse_title(title: str, artist: str = "") -> dict[str, Any]:
             core, tags = left, f"{tags} {right}"
     tag_text = fold(tags)
     # bare trailing words outside brackets, e.g. "Pimpin Instrumental", "Hot In Herre Clean"
+    # ...but only when the brackets didn't already carry a tag: "Let's Get Dirty (Clean)" is a song called
+    # "Let's Get Dirty", not a dirty version.
     core_f = fold(core)
     words = core_f.split()
-    while words and (any(p.fullmatch(words[-1]) for _, p in KIND_PATTERNS) or words[-1] in {"clean", "dirty", "explicit"}):
+    bracket_tagged = bool(tag_text) and (any(p.search(tag_text) for _, p in KIND_PATTERNS)
+                                         or "clean" in tag_text or "dirty" in tag_text)
+    while not bracket_tagged and len(words) > 1 and (any(p.fullmatch(words[-1]) for _, p in KIND_PATTERNS)
+                                                     or words[-1] in {"clean", "dirty", "explicit"}):
         tag_text = f"{tag_text} {words.pop()}"
     core_f = " ".join(words)
 
