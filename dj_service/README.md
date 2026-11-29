@@ -54,6 +54,51 @@ npx @modelcontextprotocol/inspector .venv/bin/apr-dj mcp
 
 Inspect and invoke `health_check`, `list_tracks`, and `get_track_features`. The Inspector launches its own web UI.
 
+## Your own scripts as MCP tools (read-only)
+
+Three tools wrap a DJ's existing Python scripts, which stay outside this repo:
+
+| Tool | Wraps | What it does |
+| --- | --- | --- |
+| `scan_duplicates` | `find_duplicates.py` | Exact copies and same-song duplicates in the given folders; marks the copy to keep |
+| `intake_check` | `intake_check.py` | Grades new downloads: bitrate, already owned, on the wanted list. Does not write `intake_report.json` |
+| `soulseek_search` | `search_and_download.py` | Dry-run search through local slskd, ranked by the script's rules. Never queues a download |
+
+Setup:
+
+```bash
+pip install -e ".[toolkit]"            # slskd-api (AGPL-3.0) + openpyxl, used by search_and_download.py
+export APR_DJ_TOOLS_DIR="/path/to/your/scripts"
+export SLSKD_API_KEY="..."             # or put it in ~/.apr-dj/slskd_api_key
+claude mcp add apr-dj -e APR_DJ_TOOLS_DIR="$APR_DJ_TOOLS_DIR" -- "$PWD/.venv/bin/apr-dj" mcp
+```
+
+Script output is redirected to stderr so it cannot corrupt the MCP stream. Each Soulseek query takes 15–30 seconds.
+
+## Serato versions and structure analysis
+
+- `link_versions` groups every local Serato track by song and labels each version (original, clean, dirty, intro, instrumental, acapella, remix, edit). It reads an in-memory snapshot of `master.sqlite` (schema 202); Serato's file is never opened for writing.
+- `analyze_structure` returns BPM, bars, labelled sections and phrase starts for one track (by Serato id or path). It uses [all-in-one-infer](https://github.com/openmirlab/all-in-one-infer) (MIT) in a **separate native arm64 environment**, because PyTorch needs native Apple Silicon Python:
+
+```bash
+uv venv --python /Library/Frameworks/Python.framework/Versions/3.12/bin/python3.12 ~/.apr-dj/analysis
+VIRTUAL_ENV=~/.apr-dj/analysis uv pip install all-in-one-infer torchaudio demucs-infer certifi
+```
+
+The track is decoded to a temporary WAV with ffmpeg (the original is only read). Stem separation runs on CPU (Demucs has an Apple GPU bug); the structure model uses the GPU. About 2–4 minutes per track the first time, instantly after that (cache: `~/.apr-dj/analysis-cache`).
+
+## Hot cues, harmonic matching and mashup previews
+
+| Tool | What it does | Writes |
+| --- | --- | --- |
+| `propose_hot_cues` | 8 pads on real downbeats. Default: 1 Start, 2 Vocal in, 3 First hook, 4 Verse 2, 5 Breakdown, 6 Last hook, 7 Outro, 8 Last 16. Change with `~/.apr-dj/cue_layout.json`, e.g. `{"1": "start", "2": "drop"}` (rules: start, vocal_in, first_hook, first_verse, verse_2, breakdown, bridge, drop, last_hook, outro, last_16) | Nothing |
+| `harmonic_neighbors` | What mixes out of a track: Camelot same / adjacent / relative / +2 boost, BPM tolerance with half/double time, optional colour filter | Nothing |
+| `key_report` | How keys are stored across the library (missing, unparseable, Camelot vs musical) | Nothing |
+| `mashup_candidates` | Instrumentals you own that a vocal fits over, with the pitch shift and stretch needed; lists acapellas you own | Nothing |
+| `render_mashup` | Bar-accurate preview: vocal phrase over beat phrase, stretched with rubberband (R3), pitch-shifted to a compatible key | New WAV in `~/.apr-dj/renders` only |
+
+`analyze_structure` also reports energy 1–10 per section, a track energy estimate and the first vocal bar.
+
 ## Under the hood
 
 `library.py` is the **shared service** backed by SQLite. `server.py` translates requests from AI clients into Python calls; `api.py` translates localhost browser requests into the same Python calls. The browser does not directly connect to the MCP stdio server.

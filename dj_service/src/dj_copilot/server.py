@@ -1,17 +1,28 @@
 """MCP entrypoint. The audio index is shared with the APR loopback API."""
 from mcp.server import MCPServer
 
-from . import __version__
+from . import __version__, analysis, cues, mashup, matching, serato, toolkit, versions
 from .library import get_track_features as lookup, list_tracks as search, track_count
 
 mcp = MCPServer("APR DJ Copilot")
+
+CAPABILITIES = ["list_tracks", "get_track_features", "scan_duplicates", "intake_check", "soulseek_search",
+                "link_versions", "analyze_structure", "propose_hot_cues", "harmonic_neighbors", "key_report",
+                "mashup_candidates", "render_mashup"]
+
+
+def _safe(fn, *args, **kwargs) -> dict:
+    try:
+        return fn(*args, **kwargs)
+    except toolkit.ToolkitError as exc:
+        return {"error": "toolkit_unavailable", "detail": str(exc)}
 
 
 @mcp.tool()
 def health_check() -> dict:
     """Check local DJ Copilot status and read-only capabilities."""
     return {"name": "APR DJ Copilot", "version": __version__, "track_count": track_count(),
-            "capabilities": ["list_tracks", "get_track_features"], "read_only": True}
+            "capabilities": CAPABILITIES, "read_only": True}
 
 
 @mcp.tool()
@@ -24,6 +35,175 @@ def list_tracks(query: str = "", limit: int = 30) -> list[dict]:
 def get_track_features(track_id: str) -> dict:
     """Look up indexed metadata. BPM/key may be null until analysis is added."""
     return lookup(track_id) or {"error": "track_not_found", "track_id": track_id}
+
+
+@mcp.tool()
+def scan_duplicates(roots: list[str], max_groups: int = 50) -> dict:
+    """Read-only duplicate scan of music folders or drives: exact copies and the same song in
+    different files. Marks the best-quality copy to keep. Never moves or deletes anything."""
+    return _safe(toolkit.scan_duplicates, roots, max_groups)
+
+
+@mcp.tool()
+def intake_check(folder: str, use_wanted_list: bool = True, min_bitrate: int | None = None) -> dict:
+    """Grade a folder of new downloads before ingest: bitrate, already in the library, and on the
+    wanted list. Read-only: does not write intake_report.json or move files."""
+    return _safe(toolkit.intake_check, folder, use_wanted_list, min_bitrate)
+
+
+@mcp.tool()
+def soulseek_search(artist: str, title: str, album: str = "", max_queries: int = 2) -> dict:
+    """Dry-run Soulseek search through local slskd, ranked by the DJ's own quality and match rules.
+    Never queues a download. Each query takes about 15-30 seconds."""
+    return _safe(toolkit.soulseek_search, artist, title, album, max_queries)
+
+
+@mcp.tool()
+def link_versions(query: str = "", only: str = "", limit: int = 30) -> dict:
+    """Group the Serato library's versions of each song: original, clean, dirty, intro, instrumental,
+    acapella, remix, edit. Filter with query (artist or song) and only = instrumental | acapella | intro |
+    clean_and_dirty | dirty_only. Reads a snapshot of the Serato library; never writes to it."""
+    try:
+        con = serato.snapshot()
+        try:
+            return versions.link_versions(serato.local_tracks(con), query, only, limit)
+        finally:
+            con.close()
+    except (serato.SeratoError, ValueError) as exc:
+        return {"error": "link_versions_failed", "detail": str(exc)}
+
+
+class _InputError(ValueError):
+    pass
+
+
+def _analyze(serato_track_id: int | None, path: str = "", keep_stems: bool = False,
+             phrase_bars: int = 8) -> dict:
+    """Resolve a Serato id or path and return the full analysis (including _raw)."""
+    target, info = path, None
+    if serato_track_id is not None:
+        con = serato.snapshot()
+        try:
+            info = serato.track_info(con, int(serato_track_id))
+        finally:
+            con.close()
+        if info is None:
+            raise _InputError(f"Serato track {serato_track_id} not found")
+        if not info["path"]:
+            raise _InputError(f"Serato track {serato_track_id} is streaming or its drive isn't connected")
+        target = info["path"]
+    if not target:
+        raise _InputError("Give serato_track_id or path")
+    result = analysis.analyze_file(target, keep_stems=keep_stems, phrase_bars=phrase_bars)
+    if info:
+        result["serato"] = {k: info[k] for k in ("id", "artist", "title", "bpm", "key")}
+        p = versions.parse_title(info["title"] or "", info["artist"] or "")
+        result["serato"]["version"] = versions.version_label(p)
+        result["_kind"] = p["kind"]
+    return result
+
+
+AUDIO_ERRORS = (analysis.AnalysisError, serato.SeratoError, _InputError)
+
+
+def _library_tracks() -> list[dict]:
+    con = serato.snapshot()
+    try:
+        return serato.local_tracks(con)
+    finally:
+        con.close()
+
+
+@mcp.tool()
+def analyze_structure(serato_track_id: int | None = None, path: str = "", phrase_bars: int = 8,
+                      keep_stems: bool = False) -> dict:
+    """BPM, bars, labelled sections (intro, verse, chorus, bridge, outro) with energy 1-10, DJ phrase
+    starts, first vocal bar and a track energy estimate, for one track by Serato track id (from
+    link_versions) or file path. First run takes 2-4 minutes per track; results are cached.
+    keep_stems=True also saves vocals/drums/bass/other WAVs for mashups. The source file is only read."""
+    try:
+        return analysis.public(_analyze(serato_track_id, path, keep_stems, phrase_bars))
+    except AUDIO_ERRORS as exc:
+        return {"error": "analysis_failed", "detail": str(exc)}
+
+
+@mcp.tool()
+def propose_hot_cues(serato_track_id: int | None = None, path: str = "") -> dict:
+    """Propose up to 8 hot cues on real downbeats (default pads: 1 Start, 2 Vocal in, 3 First hook,
+    4 Verse 2, 5 Breakdown, 6 Last hook, 7 Outro, 8 Last 16; change in ~/.apr-dj/cue_layout.json).
+    Proposals only: nothing is written to the file or to Serato. Runs analysis first if needed."""
+    try:
+        a = _analyze(serato_track_id, path)
+        return {"read_only": True, "file": a["file"], "serato": a.get("serato"), "bpm": a["bpm"],
+                "shape": a["shape"], "pads": cues.propose(a, a["_raw"]["downbeats"])}
+    except (*AUDIO_ERRORS, ValueError) as exc:
+        return {"error": "cue_proposal_failed", "detail": str(exc)}
+
+
+@mcp.tool()
+def harmonic_neighbors(serato_track_id: int, bpm_tolerance_pct: float = 6.0, relations: str = "same,adjacent,relative,boost",
+                       color: str = "", limit: int = 25) -> dict:
+    """Tracks in the Serato library that mix out of this one: Camelot same key, adjacent (+/-1), relative
+    (major/minor) or energy boost (+2), within bpm_tolerance_pct (half/double time allowed). Optional
+    color filter (red, green, blue, cyan, pink). One version per song; acapellas/instrumentals skipped."""
+    try:
+        rel = tuple(r.strip() for r in relations.split(",") if r.strip())
+        return matching.neighbors(_library_tracks(), int(serato_track_id), bpm_tolerance_pct, rel, color, limit)
+    except (serato.SeratoError, ValueError) as exc:
+        return {"error": "neighbors_failed", "detail": str(exc)}
+
+
+@mcp.tool()
+def key_report() -> dict:
+    """How keys are stored across the Serato library: missing, unparseable, Camelot vs musical notation."""
+    try:
+        return matching.key_report(_library_tracks())
+    except serato.SeratoError as exc:
+        return {"error": "key_report_failed", "detail": str(exc)}
+
+
+@mcp.tool()
+def mashup_candidates(vocal_track_id: int, max_stretch_pct: float = 8.0, max_semitones: int = 1,
+                      limit: int = 20) -> dict:
+    """Instrumentals you own that this track's vocal could ride over: key-compatible after at most
+    max_semitones of pitch shift and within max_stretch_pct of tempo. Also lists acapellas you own."""
+    try:
+        return matching.mashup_candidates(_library_tracks(), int(vocal_track_id), max_stretch_pct, max_semitones, limit)
+    except (serato.SeratoError, ValueError) as exc:
+        return {"error": "mashup_candidates_failed", "detail": str(exc)}
+
+
+@mcp.tool()
+def render_mashup(vocal_track_id: int, beat_track_id: int, vocal_bar: int | None = None,
+                  beat_bar: int | None = None, bars: int = 16, pitch_semitones: int | None = None,
+                  vocal_gain_db: float = 0.0) -> dict:
+    """Rough-render a preview WAV: `bars` bars of vocal (default: from the first chorus) over `bars` bars
+    of beat (default: first section after the intro). Uses the vocal stem (or the file itself if it is an
+    acapella) and the drums+bass+other stems (or the file itself if it is an instrumental). Vocal is
+    stretched to the beat bar-for-bar and pitch-shifted to a compatible key unless pitch_semitones is
+    given. Writes only a new file in ~/.apr-dj/renders. First use of a track takes several minutes."""
+    try:
+        con = serato.snapshot()
+        try:
+            vinfo = serato.track_info(con, int(vocal_track_id))
+            binfo = serato.track_info(con, int(beat_track_id))
+        finally:
+            con.close()
+        if not vinfo or not binfo:
+            return {"error": "track_not_found"}
+        v_kind = versions.parse_title(vinfo["title"] or "", vinfo["artist"] or "")["kind"]
+        b_kind = versions.parse_title(binfo["title"] or "", binfo["artist"] or "")["kind"]
+        vocal = _analyze(vocal_track_id, keep_stems=v_kind != "acapella")
+        beat = _analyze(beat_track_id, keep_stems=b_kind != "instrumental")
+        result = mashup.render(vocal, beat, v_kind == "acapella", b_kind == "instrumental", vocal_bar, beat_bar,
+                               bars, pitch_semitones, vinfo["key"], binfo["key"], vocal_gain_db)
+        result["vocal"]["serato"] = f"{vinfo['artist']} - {vinfo['title']}"
+        result["beat"]["serato"] = f"{binfo['artist']} - {binfo['title']}"
+        if v_kind == "acapella":
+            result["warnings"].append("Beat grid of an acapella file is less reliable (no drums to track)")
+        return result
+    except (*AUDIO_ERRORS, mashup.MashupError) as exc:
+        return {"error": "render_failed", "detail": str(exc)}
 
 
 def main() -> None:
