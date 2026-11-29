@@ -117,7 +117,9 @@ def energy_profile(raw: dict[str, Any], sections: list[dict[str, Any]]) -> dict[
     drum_weight = statistics.median(d - m for d, m in zip(drums, mix)) if drums else -8.0
     tempo = float(raw.get("bpm") or 100)
     score = 0.4 * _clip01((loud + 22) / 14) + 0.4 * _clip01((drum_weight + 12) / 9) + 0.2 * _clip01((tempo - 70) / 60)
-    lo, hi = min(mix), max(mix)
+    # Percentiles, not min/max: a silent fade-out bar would otherwise squash every section to ~10.
+    ranked = sorted(mix)
+    lo, hi = ranked[int(0.10 * (len(ranked) - 1))], ranked[int(0.95 * (len(ranked) - 1))]
     for s in sections:
         bars = mix[s["start_bar"] - 1: s["start_bar"] - 1 + s["bars"]]
         s["energy"] = round(1 + 9 * _clip01((statistics.mean(bars) - lo) / ((hi - lo) or 1)), 1) if bars else None

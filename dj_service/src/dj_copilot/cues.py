@@ -86,8 +86,8 @@ def _rule_breakdown(a):
     hooks = [s for s in a["sections"] if s["label"] in HOOKS]
     if not hooks:
         return None
-    after = [s for s in a["sections"] if s["start_bar"] > hooks[0]["start_bar"] and s["label"] not in ("outro",)
-             and s.get("energy") is not None]
+    after = [s for s in a["sections"] if s["start_bar"] > hooks[0]["start_bar"]
+             and s["label"] not in ("outro", *HOOKS) and s.get("energy") is not None]
     for s in after:
         if s["label"] in ("bridge", "break", "inst", "solo"):
             return s["start_bar"], f"{s['label']} section"
