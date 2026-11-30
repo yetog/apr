@@ -92,12 +92,26 @@ The track is decoded to a temporary WAV with ffmpeg (the original is only read).
 | Tool | What it does | Writes |
 | --- | --- | --- |
 | `propose_hot_cues` | 8 pads on real downbeats. Default: 1 Start, 2 Vocal in, 3 First hook, 4 Verse 2, 5 Breakdown, 6 Last hook, 7 Outro, 8 Last 16. Change with `~/.apr-dj/cue_layout.json`, e.g. `{"1": "start", "2": "drop"}` (rules: start, vocal_in, first_hook, first_verse, verse_2, breakdown, bridge, drop, last_hook, outro, last_16) | Nothing |
+| `write_hot_cues` | Puts those cues on the track's **empty** pads, in the MP3's `Serato Markers2` tag where Serato 4 reads them. `dry_run=true` (default) shows the plan. Your pads are never changed; a proposal within a beat of one of your cues is skipped; `mode="untouched_only"` skips any track that already has a cue. Warns when Serato's beatgrid sits off the beat. MP3 only; needs `pip install -e ".[serato]"` ([serato-tools](https://github.com/bvandercar-vt/serato-tools), MIT) | The MP3's Serato cue tag (never the audio); original tag backed up to `~/.apr-dj/cue-backups` |
+| `undo_hot_cues` | Puts back the exact cue tags the file had before APR first wrote to it | The same tag |
 | `harmonic_neighbors` | What mixes out of a track: Camelot same / adjacent / relative / +2 boost, BPM tolerance with half/double time, optional colour filter | Nothing |
 | `key_report` | How keys are stored across the library (missing, unparseable, Camelot vs musical) | Nothing |
 | `mashup_candidates` | Instrumentals you own that a vocal fits over, with the pitch shift and stretch needed; lists acapellas you own | Nothing |
 | `render_mashup` | Bar-accurate preview: vocal phrase over beat phrase, stretched with rubberband (R3), pitch-shifted to a compatible key | New WAV in `~/.apr-dj/renders` only |
 
 `analyze_structure` also reports energy 1–10 per section, a track energy estimate and the first vocal bar.
+
+How cue writing works, and what was checked on this library:
+
+- Serato DJ Pro 4's `master.sqlite` has no cue table: hot cues live in each file's `Serato Markers2` ID3 frame.
+- Timing: ffmpeg (used for analysis) skips an MP3's LAME/Xing info frame and encoder delay; Serato doesn't. For those
+  files cues are shifted by 1152 samples + the delay (~51 ms). After that shift, analysed beats sit 0–2 ms from a good
+  Serato grid. Cues go on the beat analysis heard, not snapped to Serato's grid, because some grids are 100+ ms off
+  (the plan warns when they are).
+- The file keeps its ID3 version (v2.3 stays v2.3); the audio decodes bit-identical before and after.
+- The legacy `Serato Markers_` frame is removed on write (a stale one hides Markers2 changes from Serato); the write is
+  refused if it holds cues Markers2 doesn't, or can't be read.
+- serato-tools re-encodes all 210 real tags sampled to the same entries (26 differ only in base64 padding/tag size).
 
 ## Spotify and the Soulseek loop
 

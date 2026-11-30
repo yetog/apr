@@ -13,6 +13,8 @@ dependencies = ["mcp>=2.0,<3", "mutagen>=1.47,<2"]
 test = ["pytest>=8,<10"]
 # Needed only by the DJ's own search_and_download.py. Note: slskd-api is AGPL-3.0.
 toolkit = ["slskd-api>=0.2,<1", "openpyxl>=3.1,<4"]
+# Writing hot cues into Serato tags (MIT). Needs Python 3.12+.
+serato = ["serato-tools[track-tags]>=6,<7; python_version >= '3.12'"]
 
 [project.scripts]
 apr-dj = "dj_copilot.cli:main"

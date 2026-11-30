@@ -1,7 +1,7 @@
 """MCP entrypoint. The audio index is shared with the APR loopback API."""
 from mcp.server import MCPServer
 
-from . import __version__, analysis, cues, loop, mashup, matching, prep, serato, streaming, toolkit, versions
+from . import __version__, analysis, cue_writer, cues, loop, mashup, matching, prep, serato, streaming, toolkit, versions
 from .library import get_track_features as lookup, list_tracks as search, track_count
 
 mcp = MCPServer("APR DJ Copilot")
@@ -11,9 +11,12 @@ CAPABILITIES = ["list_tracks", "get_track_features", "scan_duplicates", "intake_
                 "propose_hot_cues", "harmonic_neighbors", "key_report", "mashup_candidates", "render_mashup",
                 "prep_report", "spotify_playlists", "spotify_missing", "wanted_list", "wanted_add",
                 "wanted_add_clean_versions", "wanted_search", "wanted_queue", "wanted_refresh",
-                "soulseek_retry_failed", "ingest_downloads", "slskd_status"]
-# Existing music files and Serato are never modified or deleted. These are the only tools that write:
-WRITES = {"soulseek_download / wanted_queue / wanted_refresh(retry)": "queue downloads in slskd",
+                "soulseek_retry_failed", "ingest_downloads", "slskd_status", "write_hot_cues", "undo_hot_cues"]
+# Serato's database is never modified, and no music file is deleted or has its audio changed. These are the only
+# tools that write:
+WRITES = {"write_hot_cues (dry_run=false)": "adds hot cues to EMPTY pads in an MP3's Serato tag (original tag backed "
+                                            "up to ~/.apr-dj/cue-backups; undo_hot_cues restores it)",
+          "soulseek_download / wanted_queue / wanted_refresh(retry)": "queue downloads in slskd",
           "ingest_downloads (dry_run=false)": "copies new files into ~/Music/DJ Library",
           "soulseek_retry_failed (dry_run=false)": "re-queues failed downloads from backups",
           "render_mashup": "new WAV in ~/.apr-dj/renders",
@@ -33,8 +36,9 @@ def health_check() -> dict:
     """Check local DJ Copilot status and read-only capabilities."""
     return {"name": "APR DJ Copilot", "version": __version__, "track_count": track_count(),
             "capabilities": CAPABILITIES,
-            # read_only = the music library and Serato are never modified; WRITES lists the exceptions
-            "read_only": True, "library_read_only": True, "writes": WRITES}
+            # read_only = Serato's database and the audio are never modified; WRITES lists every exception
+            # (write_hot_cues edits an MP3's Serato cue tag, only when asked, with a backup)
+            "read_only": True, "library_read_only": False, "writes": WRITES}
 
 
 @mcp.tool()
@@ -143,13 +147,53 @@ def analyze_structure(serato_track_id: int | None = None, path: str = "", phrase
 def propose_hot_cues(serato_track_id: int | None = None, path: str = "") -> dict:
     """Propose up to 8 hot cues on real downbeats (default pads: 1 Start, 2 Vocal in, 3 First hook,
     4 Verse 2, 5 Breakdown, 6 Last hook, 7 Outro, 8 Last 16; change in ~/.apr-dj/cue_layout.json).
-    Proposals only: nothing is written to the file or to Serato. Runs analysis first if needed."""
+    Proposals only (times as decoded); write_hot_cues puts them on empty pads. Runs analysis first if needed."""
     try:
         a = _analyze(serato_track_id, path)
         return {"read_only": True, "file": a["file"], "serato": a.get("serato"), "bpm": a["bpm"],
                 "shape": a["shape"], "pads": cues.propose(a, a["_raw"]["downbeats"])}
     except (*AUDIO_ERRORS, ValueError) as exc:
         return {"error": "cue_proposal_failed", "detail": str(exc)}
+
+
+@mcp.tool()
+def write_hot_cues(serato_track_id: int | None = None, path: str = "", dry_run: bool = True,
+                   mode: str = "fill_empty") -> dict:
+    """Put the proposed hot cues (see propose_hot_cues) on a track's EMPTY pads, where Serato reads them (the MP3's
+    Serato Markers2 tag). dry_run=true (default) only shows the plan: which pads get written, kept or skipped.
+    Pads you set are never changed; a proposal within a beat of one of your cues is skipped; mode="untouched_only"
+    skips any track that already has a cue. The original tag is backed up first: undo_hot_cues puts it back.
+    Warns when Serato's beatgrid sits off the beat. MP3 only. Reload the track in Serato to see new pads."""
+    try:
+        a = _analyze(serato_track_id, path)
+        raw = a["_raw"]
+        pl = cue_writer.plan(a["path"], cues.propose(a, raw["downbeats"]), a["bpm"], raw.get("beats"), mode=mode,
+                             duration=raw.get("duration"))
+        pl["serato"] = a.get("serato")
+        if dry_run:
+            return {"dry_run": True, **pl}
+        return {"dry_run": False, **pl, "result": cue_writer.write(pl)}
+    except (*AUDIO_ERRORS, cue_writer.CueWriteError, ValueError) as exc:
+        return {"error": "cue_write_failed", "detail": str(exc)}
+
+
+@mcp.tool()
+def undo_hot_cues(serato_track_id: int | None = None, path: str = "") -> dict:
+    """Restore a track's Serato cue tags to exactly what they were before write_hot_cues first changed them."""
+    try:
+        target = path
+        if serato_track_id is not None:
+            con = serato.snapshot()
+            try:
+                info = serato.track_info(con, int(serato_track_id))
+            finally:
+                con.close()
+            target = (info or {}).get("path") or ""
+        if not target:
+            return {"error": "undo_failed", "detail": "Give serato_track_id (on a connected drive) or path"}
+        return cue_writer.undo(target)
+    except (serato.SeratoError, cue_writer.CueWriteError) as exc:
+        return {"error": "undo_failed", "detail": str(exc)}
 
 
 @mcp.tool()
