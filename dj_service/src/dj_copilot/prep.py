@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import analysis, cues, loop, matching, serato, streaming, toolkit, versions
+from . import analysis, cue_review, cues, loop, matching, serato, streaming, toolkit, versions
 
 
 def reports_dir() -> Path:
@@ -152,9 +152,24 @@ def run(inbox: Path | None = None, analyse_limit: int = 10, budget_minutes: floa
         analysed.append({"id": t["id"], "track": f"{t['artist']} - {t['title']}", "why": t["reason"],
                          "bpm": res["bpm"], "serato_bpm": t.get("bpm"), "key": t.get("key"),
                          "energy": res.get("track_energy"), "shape": res["shape"],
-                         "cues": [f"{p['pad']} {p['name']} @ bar {p['bar']} ({p['time']}s)" for p in pads if p["time"] is not None]})
+                         "cues": [f"{p['pad']} {p['name']} @ bar {p['bar']} ({p['time']}s)" for p in pads if p["time"] is not None],
+                         "cue_review": _cue_review(res, t["path"])})
     report["analysed"] = analysed
     return _finish(report, started)
+
+
+def _cue_review(res: dict[str, Any], path: str) -> dict[str, Any] | None:
+    """Review of the pads already set (MP3s with cues only). Suggestions only: nothing is written."""
+    if not str(path).lower().endswith(".mp3"):
+        return None
+    r, err = _try(cue_review.review, res, path)
+    if err:
+        return {"error": err}
+    if not r["your_pads"]:
+        return {"summary": "no pads set yet", "suggestions": len(r["suggestions"])}
+    return {"summary": r["summary"], "warning": r.get("warning"),
+            "suggestions": [f"{s['id']} {s['kind']} pad {s['pad']}{' ' + s['name'] if s.get('name') else ''} "
+                            f"@ {s['at']}s: {s['why']}" for s in r["suggestions"]]}
 
 
 def _finish(report: dict[str, Any], started: float) -> dict[str, Any]:
@@ -209,7 +224,13 @@ def to_markdown(r: dict[str, Any]) -> str:
                 continue
             L.append(f"- **{a['track']}** ({a['why']}) — {a['bpm']} BPM (Serato {a['serato_bpm']}), key {a['key']}, "
                      f"energy {a['energy']}  \n  {a['shape']}  \n  Cues: " + "; ".join(a["cues"]))
+            cr = a.get("cue_review")
+            if cr and isinstance(cr.get("suggestions"), list):
+                L.append(f"  Your pads: {cr['summary']}" + (f". {cr['warning']}" if cr.get("warning") else ""))
+                L += [f"  - {x}" for x in cr["suggestions"]]
         L.append("")
+    if any((a.get("cue_review") or {}).get("suggestions") for a in r.get("analysed", [])):
+        L += ['_Cue suggestions change nothing until you pick them: "apply cue suggestions s1, s3 on <track>"._', ""]
     if r.get("analysis_stopped"):
         L += [f"_{r['analysis_stopped']}_", ""]
     if r["errors"]:

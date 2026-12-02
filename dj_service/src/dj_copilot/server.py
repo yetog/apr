@@ -1,7 +1,7 @@
 """MCP entrypoint. The audio index is shared with the APR loopback API."""
 from mcp.server import MCPServer
 
-from . import __version__, analysis, cue_writer, cues, loop, mashup, matching, prep, serato, streaming, toolkit, versions
+from . import __version__, analysis, cue_review, cue_writer, cues, loop, mashup, matching, prep, serato, streaming, toolkit, versions
 from .library import get_track_features as lookup, list_tracks as search, track_count
 
 mcp = MCPServer("APR DJ Copilot")
@@ -11,11 +11,14 @@ CAPABILITIES = ["list_tracks", "get_track_features", "scan_duplicates", "intake_
                 "propose_hot_cues", "harmonic_neighbors", "key_report", "mashup_candidates", "render_mashup",
                 "prep_report", "spotify_playlists", "spotify_missing", "wanted_list", "wanted_add",
                 "wanted_add_clean_versions", "wanted_search", "wanted_queue", "wanted_refresh",
-                "soulseek_retry_failed", "ingest_downloads", "slskd_status", "write_hot_cues", "undo_hot_cues"]
+                "soulseek_retry_failed", "ingest_downloads", "slskd_status", "write_hot_cues", "undo_hot_cues", "review_cues",
+                "apply_cue_suggestions"]
 # Serato's database is never modified, and no music file is deleted or has its audio changed. These are the only
 # tools that write:
 WRITES = {"write_hot_cues (dry_run=false)": "adds hot cues to EMPTY pads in an MP3's Serato tag (original tag backed "
                                             "up to ~/.apr-dj/cue-backups; undo_hot_cues restores it)",
+          "apply_cue_suggestions (dry_run=false)": "the picked suggestions only: adds cues to free pads, nudges or "
+                                                   "reuses a pad you chose (same backup + undo_hot_cues)",
           "soulseek_download / wanted_queue / wanted_refresh(retry)": "queue downloads in slskd",
           "ingest_downloads (dry_run=false)": "copies new files into ~/Music/DJ Library",
           "soulseek_retry_failed (dry_run=false)": "re-queues failed downloads from backups",
@@ -175,6 +178,42 @@ def write_hot_cues(serato_track_id: int | None = None, path: str = "", dry_run: 
         return {"dry_run": False, **pl, "result": cue_writer.write(pl)}
     except (*AUDIO_ERRORS, cue_writer.CueWriteError, ValueError) as exc:
         return {"error": "cue_write_failed", "detail": str(exc)}
+
+
+@mcp.tool()
+def review_cues(serato_track_id: int | None = None, path: str = "") -> dict:
+    """Review the hot cues already set on a track: each pad's bar, beat and section, whether it matches a detected
+    moment, sits off the beat (or between beats, likely a pickup: left alone) or duplicates another pad. Then
+    suggestions with ids: add a missing moment on a free pad, nudge a slightly-off pad onto the beat, or reuse a
+    duplicate pad. Nothing is written; apply_cue_suggestions writes only the ids you pick. MP3 only."""
+    try:
+        a = _analyze(serato_track_id, path)
+        r = cue_review.review(a, a["path"])
+        r["serato"] = a.get("serato")
+        return r
+    except (*AUDIO_ERRORS, cue_writer.CueWriteError, ValueError) as exc:
+        return {"error": "cue_review_failed", "detail": str(exc)}
+
+
+@mcp.tool()
+def apply_cue_suggestions(ids: str, serato_track_id: int | None = None, path: str = "", dry_run: bool = True) -> dict:
+    """Write the review_cues suggestions you picked, by id (e.g. "s1,s3"; "adds" = every add). Re-runs the review
+    first, so ids refer to the track as it is now; a pad you moved since is refused, never overwritten.
+    dry_run=true (default) shows exactly what would change. Backup + undo_hot_cues as for write_hot_cues."""
+    try:
+        a = _analyze(serato_track_id, path)
+        r = cue_review.review(a, a["path"])
+        wanted = [i.strip() for i in ids.split(",") if i.strip()]
+        if wanted == ["adds"]:
+            wanted = [s["id"] for s in r["suggestions"] if s["kind"] == "add"]
+        picked = [s for s in r["suggestions"] if s["id"] in wanted]
+        if dry_run:
+            unknown = sorted(set(wanted) - {s["id"] for s in picked})
+            return {"dry_run": True, "file": r["file"], "would_apply": picked,
+                    **({"unknown_ids": unknown} if unknown else {})}
+        return {"dry_run": False, "file": r["file"], "result": cue_review.apply(r, wanted)}
+    except (*AUDIO_ERRORS, cue_writer.CueWriteError, ValueError) as exc:
+        return {"error": "apply_failed", "detail": str(exc)}
 
 
 @mcp.tool()

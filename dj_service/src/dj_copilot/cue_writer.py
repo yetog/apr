@@ -217,22 +217,44 @@ def _save(tags: ID3, p: Path, major: int) -> None:
 
 def write(the_plan: dict[str, Any]) -> dict[str, Any]:
     """Apply a plan from `plan()`: add its "write" pads to the file's Markers2 tag."""
-    _, TrackCuesV2 = _require_serato_tools()
     if the_plan.get("blocked"):
         raise CueWriteError(the_plan["blocked"])
     todo = [r for r in the_plan["pads"] if r["action"] == "write"]
     if not todo:
         return {"written": 0, "file": the_plan["file"], "note": "nothing to write"}
-    p = _check_file(the_plan["path"])
+    out = apply(the_plan["path"], adds=[{k: r[k] for k in ("pad", "ms", "name", "color")} for r in todo])
+    out["pads"] = [{k: r[k] for k in ("pad", "name", "time")} for r in todo]
+    return out
+
+
+def apply(path: str | Path, adds: list[dict[str, Any]] = (), moves: list[dict[str, Any]] = ()) -> dict[str, Any]:
+    """Change the file's Markers2 cues.
+
+    adds:  [{pad, ms, name, color}] onto pads that are empty now.
+    moves: [{pad, from_ms, to_ms, name?, color?}] for an existing cue, only when the DJ picked that change; refused
+           unless the pad still sits at from_ms (so a cue moved by hand since the review is never overwritten).
+    """
+    _, TrackCuesV2 = _require_serato_tools()
+    adds, moves = list(adds), list(moves)
+    if not adds and not moves:
+        return {"written": 0, "note": "nothing to write"}
+    p = _check_file(path)
     tags = _tags(p)
     major = tags.version[1] if tags.version else 4
+    if major == 2:
+        raise CueWriteError("ID3 v2.2 tag: re-save the file's tags in Serato or a tag editor first")
     raw2, raw1 = _geob(tags, M2), _geob(tags, M1)
 
-    # re-check against the file as it is now (it may have changed since the plan)
-    now = {c.index + 1 for c in TrackCuesV2(raw2 or EMPTY_M2)._from_entries().cues}  # noqa: SLF001
-    clash = [r["pad"] for r in todo if r["pad"] in now]
+    # re-check against the file as it is now (it may have changed since the plan or review)
+    now = {c.index + 1: c.position for c in TrackCuesV2(raw2 or EMPTY_M2)._from_entries().cues}  # noqa: SLF001
+    clash = [a["pad"] for a in adds if a["pad"] in now]
     if clash:
         raise CueWriteError(f"pads {clash} were set since the plan was made; plan again")
+    changed = [m["pad"] for m in moves if m["pad"] not in now or abs(now[m["pad"]] - m["from_ms"]) > 2]
+    if changed:
+        raise CueWriteError(f"pads {changed} changed since the review; review again")
+    if len({a["pad"] for a in adds} | {m["pad"] for m in moves}) != len(adds) + len(moves):
+        raise CueWriteError("one change per pad")
 
     backup = _backup_file(p)
     if not backup.exists():  # keep the oldest original, never overwrite it
@@ -243,14 +265,23 @@ def write(the_plan: dict[str, Any]) -> dict[str, Any]:
             M1: base64.b64encode(raw1).decode() if raw1 is not None else None}, indent=1))
 
     tag = TrackCuesV2(raw2 or EMPTY_M2)
+    by_pad = {m["pad"]: m for m in moves}
 
-    def add(info):
-        for r in todo:
-            info.cues.append(TrackCuesV2.CueEntry(b"\x00", r["pad"] - 1, r["ms"], b"\x00",
-                                                  bytes.fromhex(r["color"]), b"\x00\x00", r["name"]))
+    def change(info):
+        for c in info.cues:
+            m = by_pad.get(c.index + 1)
+            if m:
+                c.position = int(m["to_ms"])
+                if m.get("name") is not None:
+                    c.name = m["name"]
+                if m.get("color"):
+                    c.color = bytes.fromhex(m["color"])
+        for a in adds:
+            info.cues.append(TrackCuesV2.CueEntry(b"\x00", a["pad"] - 1, int(a["ms"]), b"\x00",
+                                                  bytes.fromhex(a["color"]), b"\x00\x00", a["name"]))
         info.cues.sort(key=lambda c: c.index)
         return info
-    tag.modify_entries(add)
+    tag.modify_entries(change)
     new_raw = tag._raw_data  # noqa: SLF001 - serato-tools keeps the serialized tag here
     TrackCuesV2(new_raw)  # parse it back before it goes anywhere near the file
 
@@ -258,7 +289,7 @@ def write(the_plan: dict[str, Any]) -> dict[str, Any]:
     tags.add(GEOB(encoding=0, mime="application/octet-stream", desc=M2, data=new_raw))
     tags.delall(f"GEOB:{M1}")
     _save(tags, p, major)
-    out = {"written": len(todo), "file": p.name, "pads": [{k: r[k] for k in ("pad", "name", "time")} for r in todo],
+    out = {"written": len(adds) + len(moves), "added": len(adds), "moved": len(moves), "file": p.name,
            "backup": str(backup), "undo": "undo_hot_cues restores the original tags"}
     if serato_running():
         out["note"] = "Serato is open: re-load the track on a deck (or restart Serato) to see the new pads"
