@@ -85,15 +85,27 @@ def _disk_check():
     return check
 
 
-def load_seen() -> set[str]:
+def load_seen_state() -> dict[str, Any]:
+    """{"tracks": seen Spotify ids, "playlists": playlists already baselined, or None = from the old format}."""
     f = seen_path()
-    return set(json.loads(f.read_text())) if f.is_file() else set()
+    if not f.is_file():
+        return {"tracks": set(), "playlists": set()}
+    data = json.loads(f.read_text())
+    if isinstance(data, list):  # old format: track ids only, no record of which playlists were baselined
+        return {"tracks": set(data), "playlists": None}
+    return {"tracks": set(data.get("tracks", [])), "playlists": set(data.get("playlists", []))}
 
 
-def save_seen(ids: set[str]) -> None:
+def load_seen() -> set[str]:
+    return load_seen_state()["tracks"]
+
+
+def save_seen(ids: set[str], playlists: set[str] | None = None) -> None:
     f = seen_path()
     f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text(json.dumps(sorted(ids)))
+    if playlists is None:
+        playlists = load_seen_state()["playlists"] or set()
+    f.write_text(json.dumps({"tracks": sorted(ids), "playlists": sorted(playlists)}))
 
 
 def missing(local_tracks: list[dict[str, Any]], playlist: str = "", only_new: bool = False,
@@ -106,15 +118,20 @@ def missing(local_tracks: list[dict[str, Any]], playlist: str = "", only_new: bo
         con.close()
     owned = owned_index(local_tracks)
     on_disk = _disk_check()
-    seen = load_seen()
+    state = load_seen_state()
+    seen = state["tracks"]
+    # a playlist Serato syncs for the first time is a baseline, not new additions (else one synced 300-track
+    # playlist floods the wanted list); the old format didn't record playlists, so every current one counts as known
+    known = state["playlists"] if state["playlists"] is not None else {t["playlist"] for t in tracks}
+    baselined = sorted({t["playlist"] for t in tracks} - known) if only_new else []
     out = []
     for t in tracks:
-        if only_new and t["portable_id"] in seen:
+        if only_new and (t["portable_id"] in seen or t["playlist"] in baselined):
             continue
         if not is_owned(t, owned) and not on_disk(t["artist"] or "", t["title"] or ""):
             out.append({"artist": t["artist"], "title": t["title"], "album": t["album"], "playlist": t["playlist"],
                         "bpm": t["bpm"], "key": t["key"], "spotify": t["portable_id"]})
     if mark_seen:
-        save_seen(seen | {t["portable_id"] for t in tracks})
+        save_seen(seen | {t["portable_id"] for t in tracks}, known | {t["playlist"] for t in tracks})
     return {"playlist_filter": playlist or "(all)", "tracks_checked": len(tracks), "missing": len(out),
-            "only_new": only_new, "tracks": out}
+            "only_new": only_new, "new_playlists_baselined": baselined, "tracks": out}

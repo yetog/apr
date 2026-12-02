@@ -58,6 +58,9 @@ def pick_tracks_to_analyse(tracks: list[dict[str, Any]], con, limit: int, new_da
     return picked
 
 
+SPOTIFY_NEW_CAP = 100
+
+
 def soulseek_loop(local_tracks: list[dict[str, Any]], errors: dict[str, str], search_limit: int) -> dict[str, Any]:
     """Nightly, never downloads: refresh queued items, add new Spotify tracks you don't own, search a few."""
     out: dict[str, Any] = {}
@@ -72,10 +75,16 @@ def soulseek_loop(local_tracks: list[dict[str, Any]], errors: dict[str, str], se
         errors["spotify"] = err
     elif first_time:
         out["spotify"] = f"baseline set: {new['tracks_checked']} playlist tracks noted; new additions are picked up from tomorrow"
+    elif new["missing"] > SPOTIFY_NEW_CAP:
+        out["spotify"] = (f"{new['missing']} new playlist tracks you don't own: more than {SPOTIFY_NEW_CAP} in one night "
+                          "looks like a bulk sync, so none were added (ask to add them if you want them)")
+        out["spotify_new"] = [f"{t['artist']} - {t['title']}  ({t['playlist']})" for t in new["tracks"][:30]]
     else:
         added = loop.add(new["tracks"], source="spotify (new)")
         out["spotify"] = f"{new['missing']} new playlist tracks you don't own; {added['added']} added to the wanted list"
         out["spotify_new"] = [f"{t['artist']} - {t['title']}  ({t['playlist']})" for t in new["tracks"][:30]]
+    if not err and new.get("new_playlists_baselined"):
+        out["spotify"] += f"; {len(new['new_playlists_baselined'])} newly synced playlists noted as a baseline"
     if search_limit:
         searched, err = _try(loop.search, search_limit)
         if err:

@@ -197,6 +197,33 @@ class SpotifyTests(unittest.TestCase):
                 streaming.missing(local, mark_seen=True)
                 self.assertEqual(streaming.missing(local, only_new=True)["missing"], 0)
 
+                # Serato syncs a whole new playlist overnight: noted as a baseline, nothing counted as new
+                con = sqlite3.connect(db)
+                con.execute("INSERT INTO container VALUES (2, ?, 17)", ("Club Mix\U00105e8a2",))
+                con.execute("INSERT INTO asset VALUES (3,'streaming://spotify/3','Disclosure','Omen','',124,'5A')")
+                con.execute("INSERT INTO space_asset VALUES (3,3,1)")
+                con.execute("INSERT INTO container_asset VALUES (3,2,3,0)")
+                # ...and one track is added to a playlist we already know
+                con.execute("INSERT INTO asset VALUES (4,'streaming://spotify/4','Leven Kali','Do U Wrong','',100,'8A')")
+                con.execute("INSERT INTO space_asset VALUES (4,4,1)")
+                con.execute("INSERT INTO container_asset VALUES (4,1,4,2)")
+                con.commit()
+                con.close()
+                r = streaming.missing(local, only_new=True, mark_seen=True)
+                self.assertEqual([x["title"] for x in r["tracks"]], ["Do U Wrong"])
+                self.assertEqual(r["new_playlists_baselined"], ["Club Mix"])
+                self.assertEqual(streaming.missing(local, only_new=True)["missing"], 0)
+
+    def test_old_seen_format_is_migrated_without_a_flood(self):
+        with tempfile.TemporaryDirectory() as t:
+            seen = Path(t) / "seen.json"
+            seen.write_text('["streaming://spotify/1"]')            # old format: ids only
+            with mock.patch.dict(os.environ, {"APR_DJ_SPOTIFY_SEEN": str(seen)}):
+                state = streaming.load_seen_state()
+                self.assertIsNone(state["playlists"])
+                streaming.save_seen(state["tracks"], {"Spring 2026"})
+                self.assertEqual(streaming.load_seen_state()["playlists"], {"Spring 2026"})
+
 
 if __name__ == "__main__":
     unittest.main()
