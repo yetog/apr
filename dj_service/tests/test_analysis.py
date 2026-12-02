@@ -94,3 +94,24 @@ class AnalyzeFileTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
+class CacheKeyTests(unittest.TestCase):
+    def test_tag_changes_keep_the_key_audio_changes_do_not(self):
+        import subprocess
+        from mutagen.id3 import GEOB, ID3, TIT2
+        with tempfile.TemporaryDirectory() as t:
+            def make(name, freq):
+                p = Path(t) / name
+                subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"sine=frequency={freq}:duration=20",
+                                "-c:a", "libmp3lame", str(p)], check=True)
+                return p
+            p, other = make("a.mp3", 220), make("b.mp3", 330)
+            before = analysis.cache_key(p)
+            tags = ID3(p)
+            tags.add(TIT2(encoding=1, text="New title"))
+            tags.add(GEOB(encoding=0, mime="application/octet-stream", desc="Serato Markers2", data=b"\x01\x01" * 600))
+            tags.save(p, v2_version=3)
+            self.assertEqual(analysis.cache_key(p), before)          # cues/tags written: analysis kept
+            self.assertNotEqual(analysis.cache_key(other), before)    # different audio

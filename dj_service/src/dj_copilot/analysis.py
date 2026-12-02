@@ -56,9 +56,43 @@ def _native_prefix() -> list[str]:
     return []
 
 
-def cache_key(path: Path) -> str:
+def _legacy_key(path: Path) -> str:
     st = path.stat()
     return hashlib.sha256(f"{path}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:24]
+
+
+def cache_key(path: Path) -> str:
+    """Fingerprint of the audio, not the tags: writing cues or colours (or Serato saving its own tags) changes the
+    file's size and time but not its audio, and must not throw away a 3-minute analysis. Skips an ID3v2 tag at the
+    start and an ID3v1 tag at the end, then hashes the audio length and three 64 KB samples. Copies share it."""
+    size = path.stat().st_size
+    start, end, chunk = 0, size, 65536
+    with open(path, "rb") as f:
+        head = f.read(10)
+        if len(head) == 10 and head[:3] == b"ID3":
+            s = head[6:10]
+            start = 10 + ((s[0] & 0x7F) << 21 | (s[1] & 0x7F) << 14 | (s[2] & 0x7F) << 7 | (s[3] & 0x7F))
+            start += 10 if head[5] & 0x10 else 0  # footer
+        if end - start > 128:
+            f.seek(end - 128)
+            if f.read(3) == b"TAG":
+                end -= 128
+        h = hashlib.sha256(str(end - start).encode())
+        span = max(0, end - start - chunk)
+        for frac in (0.2, 0.5, 0.8):
+            f.seek(start + int(span * frac))
+            h.update(f.read(min(chunk, end - start)))
+    return "a" + h.hexdigest()[:23]
+
+
+def _cache_folder(src: Path) -> Path:
+    """The cache folder for a file; moves an analysis cached under the old (path + time) key to the new one."""
+    folder = cache_root() / cache_key(src)
+    if not folder.exists():
+        legacy = cache_root() / _legacy_key(src)
+        if legacy.is_dir():
+            legacy.rename(folder)
+    return folder
 
 
 # ── Phrasing (pure; tested without the model) ────────────────────────────────
@@ -141,7 +175,7 @@ def summarize(raw: dict[str, Any], phrase_bars: int = 8) -> dict[str, Any]:
 def load_raw(path: str | Path) -> dict[str, Any] | None:
     """Cached raw analysis for a file, if any (current worker version only)."""
     src = Path(path).expanduser().resolve()
-    f = cache_root() / cache_key(src) / "result.json"
+    f = _cache_folder(src) / "result.json"
     if f.is_file():
         raw = json.loads(f.read_text())
         if raw.get("worker_version", 1) >= WORKER_VERSION:
@@ -159,8 +193,7 @@ def analyze_file(path: str | Path, keep_stems: bool = False, phrase_bars: int = 
     if src.suffix.lower() not in AUDIO_EXTS:
         raise AnalysisError(f"Not an audio file: {src.name}")
     src = src.resolve()
-    key = cache_key(src)
-    folder = cache_root() / key
+    folder = _cache_folder(src)
     result_file = folder / "result.json"
     if result_file.is_file():
         raw = json.loads(result_file.read_text())
