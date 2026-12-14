@@ -1,7 +1,11 @@
 """MCP entrypoint. The audio index is shared with the APR loopback API."""
+from collections import Counter
+
 from mcp.server import MCPServer
 
-from . import __version__, analysis, cue_review, cue_writer, cues, loop, mashup, matching, prep, serato, streaming, toolkit, versions
+from . import (__version__, analysis, cue_review, cue_writer, cues, loop, mashup, matching, playlists, prep, serato,
+               streaming, toolkit, versions)
+from . import serato_insight as insight_mod
 from .library import get_track_features as lookup, list_tracks as search, track_count
 
 mcp = MCPServer("APR DJ Copilot")
@@ -12,13 +16,15 @@ CAPABILITIES = ["list_tracks", "get_track_features", "scan_duplicates", "intake_
                 "prep_report", "spotify_playlists", "spotify_missing", "wanted_list", "wanted_add",
                 "wanted_add_clean_versions", "wanted_search", "wanted_queue", "wanted_refresh",
                 "soulseek_retry_failed", "ingest_downloads", "slskd_status", "write_hot_cues", "undo_hot_cues", "review_cues",
-                "apply_cue_suggestions"]
+                "apply_cue_suggestions", "serato_insight", "scan_serato_insight", "make_playlist"]
 # Serato's database is never modified, and no music file is deleted or has its audio changed. These are the only
 # tools that write:
 WRITES = {"write_hot_cues (dry_run=false)": "adds hot cues to EMPTY pads in an MP3's Serato tag (original tag backed "
                                             "up to ~/.apr-dj/cue-backups; undo_hot_cues restores it)",
           "apply_cue_suggestions (dry_run=false)": "the picked suggestions only: adds cues to free pads, nudges or "
                                                    "reuses a pad you chose (same backup + undo_hot_cues)",
+          "make_playlist (dry_run=false)": "an .m3u file in ~/.apr-dj/playlists (drag it into Serato to make a crate)",
+          "scan_serato_insight": "its cache, ~/.apr-dj/serato-insight.json",
           "soulseek_download / wanted_queue / wanted_refresh(retry)": "queue downloads in slskd",
           "ingest_downloads (dry_run=false)": "copies new files into ~/Music/DJ Library",
           "soulseek_retry_failed (dry_run=false)": "re-queues failed downloads from backups",
@@ -96,6 +102,23 @@ class _InputError(ValueError):
     pass
 
 
+def _resolve_path(serato_track_id: int | None, path: str = "") -> str:
+    if serato_track_id is None:
+        if not path:
+            raise _InputError("Give serato_track_id or path")
+        return path
+    con = serato.snapshot()
+    try:
+        info = serato.track_info(con, int(serato_track_id))
+    finally:
+        con.close()
+    if info is None:
+        raise _InputError(f"Serato track {serato_track_id} not found")
+    if not info["path"]:
+        raise _InputError(f"Serato track {serato_track_id} is streaming or its drive isn't connected")
+    return info["path"]
+
+
 def _analyze(serato_track_id: int | None, path: str = "", keep_stems: bool = False,
              phrase_bars: int = 8) -> dict:
     """Resolve a Serato id or path and return the full analysis (including _raw)."""
@@ -161,12 +184,29 @@ def propose_hot_cues(serato_track_id: int | None = None, path: str = "") -> dict
 
 @mcp.tool()
 def write_hot_cues(serato_track_id: int | None = None, path: str = "", dry_run: bool = True,
-                   mode: str = "fill_empty") -> dict:
+                   mode: str = "fill_empty", source: str = "analysis") -> dict:
     """Put the proposed hot cues (see propose_hot_cues) on a track's EMPTY pads, where Serato reads them (the MP3's
     Serato Markers2 tag). dry_run=true (default) only shows the plan: which pads get written, kept or skipped.
     Pads you set are never changed; a proposal within a beat of one of your cues is skipped; mode="untouched_only"
     skips any track that already has a cue. The original tag is backed up first: undo_hot_cues puts it back.
-    Warns when Serato's beatgrid sits off the beat. MP3 only. Reload the track in Serato to see new pads."""
+    Warns when Serato's beatgrid sits off the beat. MP3 only. Reload the track in Serato to see new pads.
+    source="serato" uses Serato's own analysis instead (see serato_insight): instant, made for house/techno
+    (Start, Mix in, Breakdown, Drop, Breakdown 2, Drop 2, Outro, Last 16, snapped to Serato's grid)."""
+    if source == "serato":
+        try:
+            target = _resolve_path(serato_track_id, path)
+            x = insight_mod.insight(target)
+            off = cue_writer.decoder_offset_ms(target) / 1000  # plan() adds it back; these are already Serato time
+            props = [{**c, "time": c["time"] - off} for c in x["cue_proposals"]]
+            pl = cue_writer.plan(target, props, x["bpm"], None, mode=mode, duration=x["duration"])
+            pl["shape"], pl["curve"] = x["shape"], x["curve"]
+            if dry_run:
+                return {"dry_run": True, **pl}
+            return {"dry_run": False, **pl, "result": cue_writer.write(pl)}
+        except (insight_mod.InsightError, cue_writer.CueWriteError, ValueError, _InputError) as exc:
+            return {"error": "cue_write_failed", "detail": str(exc)}
+    if source != "analysis":
+        return {"error": "bad_source", "detail": 'source is "analysis" or "serato"'}
     try:
         a = _analyze(serato_track_id, path)
         raw = a["_raw"]
@@ -178,6 +218,87 @@ def write_hot_cues(serato_track_id: int | None = None, path: str = "", dry_run: 
         return {"dry_run": False, **pl, "result": cue_writer.write(pl)}
     except (*AUDIO_ERRORS, cue_writer.CueWriteError, ValueError) as exc:
         return {"error": "cue_write_failed", "detail": str(exc)}
+
+
+@mcp.tool()
+def serato_insight(serato_track_id: int | None = None, path: str = "") -> dict:
+    """What Serato's own analysis (saved in the MP3's tags) says about a track, instantly and read-only: an energy
+    curve, overall level (level_pct = where it sits in your library, once scan_serato_insight has run), intro end,
+    breakdowns and drops, outro, snapped to bars of Serato's beatgrid, and hot cue proposals for dance tracks.
+    Breakdowns show clearly in house/techno; hip hop verses/hooks don't show (analyze_structure finds those)."""
+    try:
+        x = insight_mod.insight(_resolve_path(serato_track_id, path))
+        lib = insight_mod.load().get(x["path"])
+        if lib and "level_pct" in lib:
+            x["level_pct"] = lib["level_pct"]
+        return x
+    except (insight_mod.InsightError, _InputError) as exc:
+        return {"error": "insight_failed", "detail": str(exc)}
+
+
+@mcp.tool()
+def scan_serato_insight(folder: str = "", genre: str = "", time_budget_s: int = 240) -> dict:
+    """Read Serato's analysis for every MP3 in the library (or those whose folder/genre contains the text given) into
+    ~/.apr-dj/serato-insight.json: energy level, shape (breakdowns), intro/outro. Cached: re-runs only read new or
+    changed files. The whole library takes about a minute. Then returns counts by shape."""
+    con = serato.snapshot()
+    try:
+        tracks = playlists.library_tracks(con)
+    finally:
+        con.close()
+    if folder:
+        tracks = [t for t in tracks if folder.lower() in (t.get("path") or "").lower()]
+    if genre:
+        tracks = [t for t in tracks if genre.lower() in (t.get("genre") or "").lower()]
+    res = insight_mod.scan(tracks, time_budget_s=time_budget_s)
+    cache = insight_mod.load()
+    picked = [cache[t["path"]] for t in tracks if t.get("path") in cache and "level" in cache[t["path"]]]
+    res["shapes"] = dict(Counter(v["shape"] for v in picked).most_common())
+    res["tracks_in_selection"] = len(picked)
+    return res
+
+
+@mcp.tool()
+def make_playlist(name: str, colors: str = "", bpm_min: float | None = None, bpm_max: float | None = None,
+                  genres: str = "", keys: str = "", folder: str = "", min_level_pct: int | None = None,
+                  max_level_pct: int | None = None, order: str = "bpm", limit: int = 100, dry_run: bool = True,
+                  overwrite: bool = False) -> dict:
+    """Build a playlist from your library and save it as an .m3u you drag into Serato's crate panel (it becomes a
+    crate). Filters: colors ("pink,red"), BPM range, genres ("house,techno": text in the genre tag), Camelot keys
+    ("8A,9A"), folder text, and energy level percentile from Serato's analysis (needs scan_serato_insight).
+    order: bpm | energy | camelot. dry_run=true (default) only lists it. Serato's database is never touched."""
+    split = lambda s: [x.strip() for x in s.split(",") if x.strip()]  # noqa: E731
+    con = serato.snapshot()
+    try:
+        tracks = playlists.library_tracks(con)
+    finally:
+        con.close()
+    cache = insight_mod.load()
+    for t in tracks:
+        x = cache.get(t.get("path") or "")
+        if x and "level_pct" in x:
+            t["energy"], t["shape"] = x["level_pct"], x["shape"]
+    if folder:
+        tracks = [t for t in tracks if folder.lower() in (t.get("path") or "").lower()]
+    if min_level_pct is not None or max_level_pct is not None:
+        lo, hi = min_level_pct or 0, 100 if max_level_pct is None else max_level_pct
+        tracks = [t for t in tracks if t.get("energy") is not None and lo <= t["energy"] <= hi]
+    try:
+        bpm = (bpm_min or 0, bpm_max or 999) if bpm_min or bpm_max else None
+        picked = playlists.build(tracks, colors=split(colors) or None, bpm=bpm, genres=split(genres) or None,
+                                 keys=split(keys) or None, order=order, limit=limit)
+    except playlists.PlaylistError as exc:
+        return {"error": "playlist_failed", "detail": str(exc)}
+    rows = [{k: t.get(k) for k in ("artist", "title", "bpm", "camelot", "color_name", "energy")} for t in picked]
+    if dry_run or not picked:
+        return {"dry_run": True, "count": len(picked), "tracks": rows[:25],
+                "note": "nothing matched" if not picked else "dry_run=false saves the .m3u"}
+    try:
+        f = playlists.write_m3u(name, picked, overwrite=overwrite)
+    except playlists.PlaylistError as exc:
+        return {"error": "playlist_failed", "detail": str(exc)}
+    return {"dry_run": False, "count": len(picked), "file": str(f), "tracks": rows[:25],
+            "next": "drag the .m3u from Finder onto Serato's crate panel"}
 
 
 @mcp.tool()

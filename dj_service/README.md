@@ -96,6 +96,9 @@ The track is decoded to a temporary WAV with ffmpeg (the original is only read).
 | `undo_hot_cues` | Puts back the exact cue tags the file had before APR first wrote to it | The same tag |
 | `review_cues` | For tracks you already cued: each pad's bar, beat and section, whether it matches a detected moment, is slightly off the beat, sits between beats (likely a pickup, left alone) or duplicates another pad. Suggestions with ids: add a missing moment on a free pad, nudge a slightly-off pad, reuse a duplicate pad. The nightly report lists them for the tracks it analysed | Nothing |
 | `apply_cue_suggestions` | Writes only the ids you pick (`"s1,s3"`, or `"adds"`); dry run by default; a pad moved since the review is refused | The MP3's Serato cue tag, same backup and undo |
+| `serato_insight` | Reads Serato's own analysis from the MP3 tags: energy curve, level vs your library, intro, breakdowns and drops snapped to Serato's grid, dance cue proposals | Nothing |
+| `scan_serato_insight` | The same for the whole library (about a minute), cached; counts by shape | `~/.apr-dj/serato-insight.json` |
+| `make_playlist` | Filters by colour, BPM, genre, key, folder and energy level; dry run lists it, otherwise saves an `.m3u` to drag into Serato as a crate | `~/.apr-dj/playlists` |
 | `harmonic_neighbors` | What mixes out of a track: Camelot same / adjacent / relative / +2 boost, BPM tolerance with half/double time, optional colour filter | Nothing |
 | `key_report` | How keys are stored across the library (missing, unparseable, Camelot vs musical) | Nothing |
 | `mashup_candidates` | Instrumentals you own that a vocal fits over, with the pitch shift and stretch needed; lists acapellas you own | Nothing |

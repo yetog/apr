@@ -19,6 +19,7 @@ as audio, so for files with that header Serato's clock runs 1152 samples + the e
 from __future__ import annotations
 
 import base64
+import dataclasses
 import hashlib
 import json
 import os
@@ -34,6 +35,8 @@ from mutagen.id3 import GEOB, ID3, ID3NoHeaderError
 M2, M1 = "Serato Markers2", "Serato Markers_"
 EMPTY_M2 = b"\x01\x01" + base64.b64encode(b"\x01\x01\x00").rstrip(b"=")
 # Serato's own default pad colours, as seen on this library's pads
+# the colours the user keeps (see the colour legend); values are what Serato's track colour picker stores
+TRACK_COLORS = {"red": "ff9999", "green": "99ff99", "blue": "9999ff", "cyan": "99ffff", "pink": "ff99ff", "white": "ffffff"}
 PAD_COLORS = {1: "cc0000", 2: "cc8800", 3: "0000cc", 4: "cccc00", 5: "00cc00", 6: "cc00cc", 7: "00cccc", 8: "8800cc"}
 MODES = ("fill_empty", "untouched_only")
 GRID_WARN_MS = 30
@@ -89,8 +92,9 @@ def existing(path: str | Path) -> dict[str, Any]:
     p = _check_file(path)
     tags = _tags(p)
     raw2, raw1 = _geob(tags, M2), _geob(tags, M1)
-    v2 = []
+    v2, color = [], None
     if raw2:
+        color = (TrackCuesV2(raw2).get_track_color() or b"").hex() or None
         for c in TrackCuesV2(raw2)._from_entries().cues:  # noqa: SLF001 (serato-tools' grouped view)
             v2.append({"pad": c.index + 1, "ms": c.position, "name": c.name, "color": c.color.hex()})
     v1, legacy_error = [], None
@@ -103,7 +107,8 @@ def existing(path: str | Path) -> dict[str, Any]:
             if e.type == TrackCuesV1.EntryType.CUE and e.start_position is not None:
                 v1.append({"pad": i + 1, "ms": e.start_position})
     return {"legacy_error": legacy_error, "path": str(p), "id3_version": f"2.{tags.version[1]}" if tags.version else None,
-            "has_markers2": raw2 is not None, "has_legacy": raw1 is not None, "cues": v2, "legacy_cues": v1}
+            "has_markers2": raw2 is not None, "has_legacy": raw1 is not None, "cues": v2, "legacy_cues": v1,
+            "track_color": color}
 
 
 def decoder_offset_ms(path: str | Path) -> float:
@@ -227,16 +232,22 @@ def write(the_plan: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def apply(path: str | Path, adds: list[dict[str, Any]] = (), moves: list[dict[str, Any]] = ()) -> dict[str, Any]:
-    """Change the file's Markers2 cues.
+def apply(path: str | Path, adds: list[dict[str, Any]] = (), moves: list[dict[str, Any]] = (),
+          track_color: str | None = None) -> dict[str, Any]:
+    """Change the file's Markers2 cues and/or its track colour.
 
     adds:  [{pad, ms, name, color}] onto pads that are empty now.
     moves: [{pad, from_ms, to_ms, name?, color?}] for an existing cue, only when the DJ picked that change; refused
            unless the pad still sits at from_ms (so a cue moved by hand since the review is never overwritten).
+    track_color: one of TRACK_COLORS' hex values (the colour Serato's track colour picker stores), e.g. "ff99ff".
     """
     _, TrackCuesV2 = _require_serato_tools()
     adds, moves = list(adds), list(moves)
-    if not adds and not moves:
+    if track_color is not None:
+        track_color = track_color.lower().lstrip("#")
+        if track_color not in TRACK_COLORS.values():
+            raise CueWriteError(f"{track_color} is not a Serato track colour; use one of {sorted(TRACK_COLORS)}")
+    if not adds and not moves and track_color is None:
         return {"written": 0, "note": "nothing to write"}
     p = _check_file(path)
     tags = _tags(p)
@@ -280,6 +291,10 @@ def apply(path: str | Path, adds: list[dict[str, Any]] = (), moves: list[dict[st
             info.cues.append(TrackCuesV2.CueEntry(b"\x00", a["pad"] - 1, int(a["ms"]), b"\x00",
                                                   bytes.fromhex(a["color"]), b"\x00\x00", a["name"]))
         info.cues.sort(key=lambda c: c.index)
+        if track_color is not None:
+            col = bytes.fromhex(track_color)
+            info = dataclasses.replace(info, color=dataclasses.replace(info.color, color=col) if info.color
+                                       else TrackCuesV2.ColorEntry(b"\x00", col))
         return info
     tag.modify_entries(change)
     new_raw = tag._raw_data  # noqa: SLF001 - serato-tools keeps the serialized tag here
@@ -291,8 +306,10 @@ def apply(path: str | Path, adds: list[dict[str, Any]] = (), moves: list[dict[st
     _save(tags, p, major)
     out = {"written": len(adds) + len(moves), "added": len(adds), "moved": len(moves), "file": p.name,
            "backup": str(backup), "undo": "undo_hot_cues restores the original tags"}
+    if track_color is not None:
+        out["track_color"] = next(k for k, v in TRACK_COLORS.items() if v == track_color)
     if serato_running():
-        out["note"] = "Serato is open: re-load the track on a deck (or restart Serato) to see the new pads"
+        out["note"] = "Serato is open: re-load the track on a deck (or restart Serato) to see the change"
     return out
 
 

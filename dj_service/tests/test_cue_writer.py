@@ -162,6 +162,29 @@ class CueWriterTests(unittest.TestCase):
         with self.assertRaises(cue_writer.CueWriteError):
             cue_writer.write(pl)
 
+    def test_track_color_keeps_cues_and_undo_restores(self):
+        p = self.mp3(cues=[(1, 500), (3, 9000)])
+        original_m2 = bytes(ID3(p)["GEOB:" + cue_writer.M2].data)
+        audio = self.audio_md5(p)
+        with self.assertRaises(cue_writer.CueWriteError):
+            cue_writer.apply(p, track_color="123456")                    # not a Serato track colour
+        res = cue_writer.apply(p, track_color="FF99FF")
+        self.assertEqual(res["track_color"], "pink")
+        now = cue_writer.existing(p)
+        self.assertEqual(now["track_color"], "ff99ff")
+        self.assertEqual([(c["pad"], c["ms"]) for c in now["cues"]], [(1, 500), (3, 9000)])
+        self.assertEqual(self.audio_md5(p), audio)
+        cue_writer.apply(p, track_color="99ffff")                        # recolour replaces, never duplicates
+        self.assertEqual(cue_writer.existing(p)["track_color"], "99ffff")
+        cue_writer.undo(p)
+        self.assertEqual(bytes(ID3(p)["GEOB:" + cue_writer.M2].data), original_m2)
+
+    def test_track_color_on_untagged_file(self):
+        p = self.mp3(id3=4)
+        cue_writer.apply(p, track_color="ff9999")
+        self.assertEqual(cue_writer.existing(p)["track_color"], "ff9999")
+        self.assertEqual(cue_writer.existing(p)["cues"], [])
+
     def test_only_mp3(self):
         f = self.root / "a.flac"
         f.write_bytes(b"x")
